@@ -170,10 +170,20 @@ for IMG in "$@"; do
     continue
   fi
 
+  # The bundle's directories are 0700 (0.9.0's AppImage shipped them that
+  # way), and appimagetool's continuous build of 2026-11-06 refuses an
+  # AppDir whose directories others cannot read and enter. Open them up as
+  # its own hint says; files keep their execute bits.
+  chmod -R a+rX "$AD"
+
   # Repack over the original path so downstream upload globs are unaffected.
+  # Its output stays out of the log unless it fails, and then says why.
   info "  repacking"
-  ARCH="${ARCH:-$(uname -m)}" "$APPIMAGETOOL" --appimage-extract-and-run \
-      "$AD" "$IMG" >/dev/null 2>&1 || die "appimagetool failed to repack $IMG"
+  if ! ARCH="${ARCH:-$(uname -m)}" "$APPIMAGETOOL" --appimage-extract-and-run \
+      "$AD" "$IMG" >"$WORK/appimagetool.log" 2>&1; then
+    grep -v '^[[:space:]]*$' "$WORK/appimagetool.log" | tail -n 30 >&2
+    die "appimagetool failed to repack $IMG"
+  fi
   chmod +x "$IMG"
 
   # Prove it rather than trusting an exit code.
