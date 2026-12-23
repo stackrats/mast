@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+base64 = "0.22"
+getrandom = "0.4"
+tempfile = "3"
 mast-contract.workspace = true
 mast-compose.workspace = true
 mast-docker.workspace = true
@@ -28,6 +31,3 @@ mast-yaml-edit = { version = "0.9.0", path = "../mast-yaml-edit" }
 serde_json.workspace = true
 rusqlite.workspace = true
 thiserror.workspace = true
-
-[dev-dependencies]
-tempfile = "3"

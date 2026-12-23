@@ -406,6 +406,67 @@ pub struct ProjectCommand {
     pub from_manifest: bool,
 }
 
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum Framework {
+    LaravelPhp,
+    LaravelRust,
+    LaravelGo,
+}
+
+impl Framework {
+    pub fn uses_host(self) -> bool {
+        matches!(self, Self::LaravelRust | Self::LaravelGo)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum HostPhase {
+    #[default]
+    Stopped,
+    Building,
+    Starting,
+    Running,
+    Sleeping,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct HostBuild {
+    pub started_unix: u64,
+    pub success: Option<bool>,
+    pub output: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct HostApp {
+    pub phase: HostPhase,
+    // Mast owns this loopback listener across rebuilds and idle suspension.
+    pub port: Option<u16>,
+    pub reverb_port: Option<u16>,
+    pub idle_minutes: u16,
+    pub builds: Vec<HostBuild>,
+    pub output: Vec<String>,
+    pub issues: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum HostTask {
+    Setup,
+    Postgres,
+    Mysql,
+    Migrate,
+    MigrationStatus,
+    Seed,
+    Routes,
+    Test,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectSummary {
@@ -497,6 +558,10 @@ pub struct ProjectSummary {
     /// as the run that announced it.
     #[serde(default)]
     pub command_ports: Vec<CommandPort>,
+    #[serde(default)]
+    pub framework: Option<Framework>,
+    #[serde(default)]
+    pub host_app: Option<HostApp>,
 }
 
 /// A local HTTPS domain served for one of a project's host commands.
@@ -530,6 +595,8 @@ pub struct DiscoveredProject {
     pub path: String,
     pub name: String,
     pub is_sail: bool,
+    #[serde(default)]
+    pub framework: Option<Framework>,
 }
 
 /// Why docker could not be reached, in the terms a person can act on.
@@ -1485,6 +1552,21 @@ pub enum Action {
     /// Stop one of the project's saved commands the engine is running,
     /// whoever started it, and wait for it to end (ADR-0013).
     StopProjectCommand { id: ProjectId, name: String },
+    CreateHostProject {
+        parent: String,
+        name: String,
+        framework: Framework,
+        provision: bool,
+    },
+    ConfigureHost {
+        id: ProjectId,
+        enabled: bool,
+        idle_minutes: u16,
+    },
+    RunHostTask {
+        id: ProjectId,
+        task: HostTask,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -1630,6 +1712,8 @@ mod tests {
             status: ProjectStatus::Running,
             compose_project_name: Some("fake-sail-app".into()),
             is_sail: true,
+            framework: None,
+            host_app: None,
             services: vec![sample_service()],
             resolution_error: None,
             warnings: vec!["Sail project without vendor/".into()],
@@ -1842,6 +1926,7 @@ mod tests {
                 path: "/home/dev/code/other".into(),
                 name: "other".into(),
                 is_sail: false,
+                framework: None,
             }],
             projects: vec![sample_project()],
             workspaces: vec![WorkspaceSummary {

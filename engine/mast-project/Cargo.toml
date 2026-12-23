@@ -4,11 +4,13 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+mast-contract.workspace = true
 dirs = "6.0.0"
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11.0"
 thiserror.workspace = true
+toml = "1"
 tracing.workspace = true
 
 [dev-dependencies]

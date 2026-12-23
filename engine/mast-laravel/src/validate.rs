@@ -7,7 +7,8 @@ pub const SECRET_KEY_MARKERS: [&str; 7] =
 
 pub fn is_secret_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
-    SECRET_KEY_MARKERS.iter().any(|marker| upper.contains(marker))
+    matches!(upper.as_str(), "DATABASE_URL" | "REDIS_URL" | "DB_URL" | "REDIS_CACHE_URL")
+        || SECRET_KEY_MARKERS.iter().any(|marker| upper.contains(marker))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -306,6 +307,9 @@ mod tests {
     fn secret_key_detection() {
         assert!(is_secret_key("DB_PASSWORD"));
         assert!(is_secret_key("APP_KEY"));
+        assert!(is_secret_key("database_url"));
+        assert!(is_secret_key("REDIS_URL"));
+        assert!(!is_secret_key("APP_URL"));
         assert!(!is_secret_key("APP_PORT"));
     }
 }

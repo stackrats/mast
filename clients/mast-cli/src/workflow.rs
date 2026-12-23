@@ -151,7 +151,12 @@ pub(crate) async fn command(
 
 /// `mast workspace start|stop <name>`: every member, in dependency order
 /// (stopping in reverse), as the app's Start all does.
-pub(crate) async fn workspace(client: &dyn MastClient, verb: &str, wanted: &str) -> i32 {
+pub(crate) async fn workspace(
+    client: &dyn MastClient,
+    verb: &str,
+    wanted: &str,
+    shared: bool,
+) -> i32 {
     let snap = settled_snapshot(client).await;
     let matches: Vec<_> = snap
         .workspaces
@@ -175,6 +180,18 @@ pub(crate) async fn workspace(client: &dyn MastClient, verb: &str, wanted: &str)
     };
     if let Some(error) = &workspace.graph_error {
         eprintln!("{}: {error}", workspace.name);
+        return 1;
+    }
+    if !shared
+        && verb == "start"
+        && workspace
+            .members
+            .iter()
+            .any(|m| snap.projects.iter().any(|p| p.id == m.project && p.host_app.is_some()))
+    {
+        eprintln!(
+            "Start Mast desktop or mast-daemon to keep the workspace's host servers running."
+        );
         return 1;
     }
     let action = if verb == "stop" {

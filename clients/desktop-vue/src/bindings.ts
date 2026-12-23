@@ -646,7 +646,7 @@ export type Action =
  * Stop one of the project's saved commands the engine is running,
  * whoever started it, and wait for it to end (ADR-0013).
  */
-{ type: "stopProjectCommand"; id: ProjectId; name: string }
+{ type: "stopProjectCommand"; id: ProjectId; name: string } | { type: "createHostProject"; parent: string; name: string; framework: Framework; provision: boolean } | { type: "configureHost"; id: ProjectId; enabled: boolean; idle_minutes: number } | { type: "runHostTask"; id: ProjectId; task: HostTask }
 /**
  * Something wrong with a project that a click can fix, shown on its card.
  */
@@ -844,7 +844,7 @@ export type DiagnosticsHistory = { runs: DiagnosticRunSummary[]; repairs: Repair
 /**
  * A candidate found under a watched directory, not yet imported.
  */
-export type DiscoveredProject = { path: string; name: string; isSail: boolean }
+export type DiscoveredProject = { path: string; name: string; isSail: boolean; framework?: Framework | null }
 export type DockerStatus = { available: boolean; contextName: string | null; endpoint: string | null; 
 /**
  * The underlying error, verbatim. Kept for diagnostics — clients show
@@ -934,6 +934,7 @@ export type FileEditPreview = { file: string; before: string; after: string; sum
  */
 noOp: boolean }
 export type FindingSeverity = "warning" | "error"
+export type Framework = "laravelPhp" | "laravelRust" | "laravelGo"
 /**
  * What Mast actually did. Not every effect is a subprocess — config writes
  * change the developer's machine too, and a history that omitted them would
@@ -991,6 +992,9 @@ export type HistoryOutcome =
  * A file write that went through.
  */
 { type: "applied" }
+export type HostApp = { phase: HostPhase; port: number | null; reverbPort: number | null; idleMinutes: number; builds: HostBuild[]; output: string[]; issues: string[] }
+export type HostBuild = { startedUnix: number; success: boolean | null; output: string[] }
+export type HostPhase = "stopped" | "building" | "starting" | "running" | "sleeping" | "failed"
 /**
  * One process tree on this machine working in a project's checkout or one
  * of its worktrees, of a kind worth knowing about — a dev server, an
@@ -1029,6 +1033,7 @@ export type HostRunOwner =
  * manager adopted it. It runs until someone stops it.
  */
 { type: "orphaned" }
+export type HostTask = "setup" | "postgres" | "mysql" | "migrate" | "migrationStatus" | "seed" | "routes" | "test"
 /**
  * User preferences: which external tools to launch (M4 integrations, `None`
  * = auto-detect) and how Mast should behave on the user's behalf.
@@ -1404,7 +1409,7 @@ commandDomains?: CommandDomain[];
  * their output ("Local: http://localhost:5173/"). An entry lasts as long
  * as the run that announced it.
  */
-commandPorts?: CommandPort[] }
+commandPorts?: CommandPort[]; framework?: Framework | null; hostApp?: HostApp | null }
 /**
  * The local HTTPS proxy's root certificate, exported for manual trust —
  * Firefox's import dialog wants the file, `curl --cacert` and

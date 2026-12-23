@@ -96,12 +96,15 @@ type RunBehavior =
     Box<dyn Fn(&std::path::Path, LifecycleVerb) -> i32 + Send + Sync>;
 
 /// Scripted lifecycle runner: emits a line, waits (cancellable), exits with a
-/// per-call code decided by `behavior`. Records (project dir name, verb).
+/// per-call code decided by `behavior`. Records (project dir name, verb), and
+/// how many calls were ever in flight at once.
 struct FakeRunner {
     delay: Duration,
     first_line: String,
     behavior: RunBehavior,
     calls: Mutex<Vec<(String, LifecycleVerb)>>,
+    /// (in flight now, most ever in flight at once)
+    in_flight: Mutex<(usize, usize)>,
 }
 
 impl FakeRunner {
@@ -119,7 +122,13 @@ impl FakeRunner {
             first_line: first_line.to_string(),
             behavior,
             calls: Mutex::new(Vec::new()),
+            in_flight: Mutex::new((0, 0)),
         })
+    }
+
+    /// The most calls that were ever running at the same time.
+    fn peak_in_flight(&self) -> usize {
+        self.in_flight.lock().unwrap().1
     }
 
     fn verbs(&self) -> Vec<LifecycleVerb> {
@@ -147,6 +156,19 @@ impl LifecycleRunner for FakeRunner {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         self.calls.lock().unwrap().push((name, verb));
+        {
+            let mut in_flight = self.in_flight.lock().unwrap();
+            in_flight.0 += 1;
+            in_flight.1 = in_flight.1.max(in_flight.0);
+        }
+        // Counted out however the call ends, cancelled included.
+        struct Leave<'a>(&'a Mutex<(usize, usize)>);
+        impl Drop for Leave<'_> {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().0 -= 1;
+            }
+        }
+        let _leave = Leave(&self.in_flight);
         let _ = lines.send(OutputLine { line: self.first_line.clone(), stderr: false }).await;
         tokio::select! {
             _ = cancel.cancelled() => return Ok(CommandOutcome::Cancelled),
@@ -189,11 +211,21 @@ fn test_engine_with(
     connector: Arc<dyn RuntimeConnector>,
     runner: Arc<dyn LifecycleRunner>,
 ) -> Engine {
+    test_engine_ready(meta_dir, connector, runner, EngineConfig::default().ready_timeout)
+}
+
+fn test_engine_ready(
+    meta_dir: &Path,
+    connector: Arc<dyn RuntimeConnector>,
+    runner: Arc<dyn LifecycleRunner>,
+    ready_timeout: Duration,
+) -> Engine {
     Engine::new(
         EngineConfig {
             hint_debounce: Duration::from_millis(30),
             reconcile_interval: Duration::from_secs(60),
             ready_grace: Duration::from_millis(200),
+            ready_timeout,
             registry_refresh: false,
             ..Default::default()
         },
@@ -698,27 +730,62 @@ async fn workspace_rig(
     fail_on: Option<&'static str>,
     envs: &[(&str, String)],
 ) -> WorkspaceRig {
+    workspace_rig_with(tmp, RigSpec { fail_on: fail_on.as_slice(), envs, ..Default::default() })
+        .await
+}
+
+/// What [`workspace_rig_with`] builds and how its runner behaves on Up.
+struct RigSpec<'a> {
+    names: &'a [&'a str],
+    /// Up exits 1.
+    fail_on: &'a [&'a str],
+    /// Up exits 0 but no container appears, so the member never gets Ready.
+    never_ready: &'a [&'a str],
+    envs: &'a [(&'a str, String)],
+    delay: Duration,
+    ready_timeout: Duration,
+}
+
+impl Default for RigSpec<'_> {
+    fn default() -> Self {
+        Self {
+            names: &["wsa", "wsb", "wsc"],
+            fail_on: &[],
+            never_ready: &[],
+            envs: &[],
+            delay: Duration::from_millis(30),
+            ready_timeout: EngineConfig::default().ready_timeout,
+        }
+    }
+}
+
+async fn workspace_rig_with(tmp: &tempfile::TempDir, spec: RigSpec<'_>) -> WorkspaceRig {
     let adapter = FakeAdapter::new();
     let mut dirs = Vec::new();
-    for name in ["wsa", "wsb", "wsc"] {
+    for name in spec.names {
         let dir = make_project(tmp.path(), name);
-        if let Some((_, env)) = envs.iter().find(|(n, _)| *n == name) {
+        if let Some((_, env)) = spec.envs.iter().find(|(n, _)| n == name) {
             std::fs::write(dir.join(".env"), env).unwrap();
         }
-        dirs.push((name, dir));
+        dirs.push((name.to_string(), dir));
     }
     let behavior_adapter = adapter.clone();
     let behavior_dirs = dirs.clone();
+    let fail_on: Vec<String> = spec.fail_on.iter().map(|n| n.to_string()).collect();
+    let never_ready: Vec<String> = spec.never_ready.iter().map(|n| n.to_string()).collect();
     let runner = FakeRunner::with_behavior(
-        Duration::from_millis(30),
+        spec.delay,
         "up",
         Box::new(move |dir, verb| {
             let name =
                 dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            if Some(name.as_str()) == fail_on && verb == LifecycleVerb::Up {
+            if verb != LifecycleVerb::Up {
+                return 0;
+            }
+            if fail_on.contains(&name) {
                 return 1;
             }
-            if verb == LifecycleVerb::Up {
+            if !never_ready.contains(&name) {
                 // Container appears — normalized compose name == dir name.
                 let canonical = behavior_dirs
                     .iter()
@@ -732,13 +799,19 @@ async fn workspace_rig(
             0
         }),
     );
-    let engine = test_engine_with(tmp.path(), Arc::new(FakeConnector(adapter)), runner.clone());
+    let engine = test_engine_ready(
+        tmp.path(),
+        Arc::new(FakeConnector(adapter)),
+        runner.clone(),
+        spec.ready_timeout,
+    );
     engine.start();
     for (_, dir) in &dirs {
         run_action(&engine, Action::ImportProject { path: dir.to_string_lossy().into() }).await;
     }
     wait_until(&engine, "all resolved", |s| {
-        s.projects.len() == 3 && s.projects.iter().all(|p| p.compose_project_name.is_some())
+        s.projects.len() == dirs.len()
+            && s.projects.iter().all(|p| p.compose_project_name.is_some())
     })
     .await;
     let ids = engine
@@ -748,6 +821,37 @@ async fn workspace_rig(
         .map(|p| (p.name.clone(), p.id.clone()))
         .collect();
     WorkspaceRig { engine, runner, ids }
+}
+
+/// Workspace members from (project, its dependencies) by rig name.
+fn rig_members(
+    rig: &WorkspaceRig,
+    edges: &[(&str, &[&str])],
+) -> Vec<mast_contract::WorkspaceMember> {
+    edges
+        .iter()
+        .map(|(project, deps)| mast_contract::WorkspaceMember {
+            project: rig.ids[*project].clone(),
+            depends_on: deps.iter().map(|d| rig.ids[*d].clone()).collect(),
+        })
+        .collect()
+}
+
+/// Save `members` as a workspace and return its id.
+async fn save_workspace(
+    rig: &WorkspaceRig,
+    members: Vec<mast_contract::WorkspaceMember>,
+) -> mast_contract::WorkspaceId {
+    run_action(&rig.engine, Action::SaveWorkspace { id: None, name: "suite".into(), members })
+        .await;
+    rig.engine.snapshot().workspaces[0].id.clone()
+}
+
+/// Members within one layer launch in project-id order, not by name, and
+/// run side by side: sort before comparing.
+fn sorted<T: Ord>(mut items: Vec<T>) -> Vec<T> {
+    items.sort();
+    items
 }
 
 fn chain_members(rig: &WorkspaceRig) -> Vec<mast_contract::WorkspaceMember> {
@@ -802,18 +906,673 @@ async fn workspace_starts_in_dependency_order_and_stops_reversed() {
 async fn workspace_member_failure_blocks_dependents() {
     let tmp = tempfile::tempdir().unwrap();
     let rig = workspace_rig(&tmp, Some("wsa"), &[]).await;
-    run_action(
-        &rig.engine,
-        Action::SaveWorkspace { id: None, name: "suite".into(), members: chain_members(&rig) },
+    let ws = save_workspace(&rig, chain_members(&rig)).await;
+
+    let (failure, lines) = start_workspace_collect(&rig.engine, ws).await;
+    assert_eq!(
+        failure.as_deref(),
+        Some("internal error: wsa start failed (exit 1); not started: wsb, wsc"),
+        "{lines:#?}"
+    );
+    assert_eq!(rig.runner.call_names(), vec!["wsa"], "wsb/wsc never started");
+    // wsc never needed wsa directly: it is skipped because wsb was.
+    assert!(lines.iter().any(|l| l == "[wsb] not started — waits on wsa"), "{lines:#?}");
+    assert!(lines.iter().any(|l| l == "[wsc] not started — waits on wsb"), "{lines:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workspace_failure_still_starts_an_independent_sibling() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rig = workspace_rig(&tmp, Some("wsa"), &[]).await;
+    // Layers: [wsa, wsb], [wsc]. wsb shares wsa's layer but not its fate.
+    let ws =
+        save_workspace(&rig, rig_members(&rig, &[("wsa", &[]), ("wsb", &[]), ("wsc", &["wsa"])]))
+            .await;
+
+    let (failure, lines) = start_workspace_collect(&rig.engine, ws).await;
+    assert_eq!(
+        failure.as_deref(),
+        Some("internal error: wsa start failed (exit 1); not started: wsc"),
+        "{lines:#?}"
+    );
+    assert_eq!(sorted(rig.runner.call_names()), vec!["wsa", "wsb"]);
+    assert!(lines.iter().any(|l| l == "[wsa] start failed (exit 1)"), "{lines:#?}");
+    assert!(lines.iter().any(|l| l == "[wsc] not started — waits on wsa"), "{lines:#?}");
+}
+
+/// The shape from the bug report: a failed member in the middle of the graph
+/// skips what needs it, directly or through a skipped member, and nothing
+/// else — later layers included.
+#[tokio::test(flavor = "multi_thread")]
+async fn workspace_failure_skips_only_what_depends_on_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rig = workspace_rig_with(
+        &tmp,
+        RigSpec {
+            names: &[
+                "identity",
+                "billing-api",
+                "storefront",
+                "admin",
+                "dispatch",
+                "reports",
+                "audit",
+            ],
+            fail_on: &["billing-api"],
+            ..Default::default()
+        },
     )
     .await;
-    let ws = rig.engine.snapshot().workspaces[0].id.clone();
+    // Layers: [identity], [billing-api, storefront],
+    // [admin, dispatch, reports], [audit].
+    let ws = save_workspace(
+        &rig,
+        rig_members(
+            &rig,
+            &[
+                ("identity", &[]),
+                ("billing-api", &["identity"]),
+                ("storefront", &["identity"]),
+                ("admin", &["billing-api", "storefront"]),
+                ("dispatch", &["billing-api"]),
+                ("reports", &["storefront"]),
+                ("audit", &["admin"]),
+            ],
+        ),
+    )
+    .await;
 
-    let failure =
-        run_action_capture_failure(&rig.engine, Action::StartWorkspace { id: ws }).await;
+    let (failure, lines) = start_workspace_collect(&rig.engine, ws).await;
     let failure = failure.expect("start must fail");
-    assert!(failure.contains("dependents blocked"), "{failure}");
-    assert_eq!(rig.runner.call_names(), vec!["wsa"], "wsb/wsc never started");
+    let skipped = failure
+        .strip_prefix("internal error: billing-api start failed (exit 1); not started: ")
+        .unwrap_or_else(|| panic!("{failure}\n{lines:#?}"));
+    let skipped: Vec<&str> = skipped.split(", ").collect();
+    assert_eq!(skipped.last(), Some(&"audit"), "the last layer's skip comes last");
+    assert_eq!(sorted(skipped), vec!["admin", "audit", "dispatch"]);
+    let calls = rig.runner.call_names();
+    assert_eq!(calls[0], "identity");
+    assert_eq!(sorted(calls[1..3].to_vec()), vec!["billing-api", "storefront"]);
+    assert_eq!(calls[3..], ["reports"]);
+    for skipped in [
+        "[admin] not started — waits on billing-api",
+        "[dispatch] not started — waits on billing-api",
+        "[audit] not started — waits on admin",
+    ] {
+        assert!(lines.iter().any(|l| l == skipped), "missing {skipped:?}: {lines:#?}");
+    }
+    // Only what started is waited on between layers.
+    assert!(lines.iter().any(|l| l == "[storefront] ready"), "{lines:#?}");
+    assert!(!lines.iter().any(|l| l.starts_with("[billing-api] waiting")), "{lines:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workspace_readiness_timeout_skips_dependents_and_carries_on() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rig = workspace_rig_with(
+        &tmp,
+        RigSpec {
+            names: &["wsa", "wsb", "wsc", "wsd"],
+            never_ready: &["wsa"],
+            ready_timeout: Duration::from_millis(800),
+            ..Default::default()
+        },
+    )
+    .await;
+    let ws = save_workspace(
+        &rig,
+        rig_members(&rig, &[("wsa", &[]), ("wsb", &[]), ("wsc", &["wsa"]), ("wsd", &["wsb"])]),
+    )
+    .await;
+
+    let (failure, lines) = start_workspace_collect(&rig.engine, ws).await;
+    assert_eq!(
+        failure.as_deref(),
+        Some("internal error: wsa did not become ready in time; not started: wsc"),
+        "{lines:#?}"
+    );
+    let calls = rig.runner.call_names();
+    assert_eq!(sorted(calls[..2].to_vec()), vec!["wsa", "wsb"]);
+    assert_eq!(calls[2..], ["wsd"]);
+    assert!(lines.iter().any(|l| l == "[wsa] did not become ready in time"), "{lines:#?}");
+    assert!(lines.iter().any(|l| l == "[wsc] not started — waits on wsa"), "{lines:#?}");
+}
+
+/// Names in the order a workspace step launches them: project-id order.
+fn step_order<'a>(rig: &WorkspaceRig, names: &[&'a str]) -> Vec<&'a str> {
+    let mut order = names.to_vec();
+    order.sort_by_key(|n| rig.ids[*n].0.clone());
+    order
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_a_workspace_start_stops_the_whole_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let names = ["wsa", "wsb", "wsc", "wsd", "wse", "wsf", "wsg"];
+    let rig = workspace_rig_with(
+        &tmp,
+        RigSpec {
+            names: &names,
+            fail_on: &names,
+            delay: Duration::from_millis(1500),
+            ..Default::default()
+        },
+    )
+    .await;
+    // One step of seven independent members, three at a time: the first
+    // three fail and the run carries on, then the cancel lands while the
+    // next ones run. The seventh can only start once one of those is done.
+    let ws = save_workspace(&rig, rig_members(&rig, &names.map(|n| (n, &[][..])))).await;
+
+    let op = rig.engine.dispatch(Action::StartWorkspace { id: ws }).unwrap();
+    let mut events = rig.engine.operation_events(op).unwrap();
+    let mut launched: Vec<String> = Vec::new();
+    let mut lines = Vec::new();
+    let mut terminal = None;
+    while let Some(event) = events.next().await {
+        match event.kind {
+            OperationEventKind::Output { line, .. } => {
+                if let Some(name) = line.strip_suffix("] start…").and_then(|l| l.strip_prefix('['))
+                {
+                    launched.push(name.to_string());
+                    if launched.len() == 4 {
+                        rig.engine.cancel(op).unwrap();
+                    }
+                }
+                lines.push(line);
+            }
+            kind if kind.is_terminal() => {
+                terminal = Some(kind);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(matches!(terminal, Some(OperationEventKind::Cancelled)), "{terminal:?}\n{lines:#?}");
+    assert!(
+        lines.iter().any(|l| l.ends_with("] start failed (exit 1)")),
+        "the run carried on past a failure: {lines:#?}"
+    );
+    // Nothing launched after the cancel: the last of the step never ran.
+    let calls = rig.runner.call_names();
+    assert!((4..=6).contains(&calls.len()), "{calls:?}");
+    let last = step_order(&rig, &names)[6];
+    assert!(!calls.iter().any(|c| c == last), "{last} started after the cancel: {calls:?}");
+    // The members in flight were stopped through the token, not run out:
+    // only a finished call prints its closing warning.
+    for name in &launched[3..] {
+        assert!(
+            !lines.iter().any(|l| l == &format!("[{name}] warning: WWWUSER")),
+            "{name} ran to the end: {lines:#?}"
+        );
+    }
+}
+
+/// A native member's own build output — cargo's, not compose's — carries its
+/// name the way a compose member's does, so a failing build reads as that
+/// member's in the run's interleaved output, and the label goes no further.
+#[tokio::test(flavor = "multi_thread")]
+async fn workspace_labels_a_native_members_build_output() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rig = workspace_rig_with(
+        &tmp,
+        RigSpec {
+            names: &["wsa", "wsb"],
+            ..Default::default()
+        },
+    )
+    .await;
+    // A Laravel Rust app that does not compile. The framework is a path
+    // stub, so the build needs no network.
+    let dir = tmp.path().join("billing");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::create_dir_all(dir.join("stub/src")).unwrap();
+    std::fs::write(
+        dir.join("stub/Cargo.toml"),
+        "[package]\nname='laravel-rust'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("stub/src/lib.rs"), "").unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname='billing'\nversion='0.1.0'\nedition='2024'\n\
+         [dependencies]\nlaravel-rust={path='stub'}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.rs"),
+        "compile_error!(\"invoice_total is missing\");\n",
+    )
+    .unwrap();
+    run_action(
+        &rig.engine,
+        Action::ImportProject {
+            path: dir.display().to_string(),
+        },
+    )
+    .await;
+    let snap = wait_until(&rig.engine, "native member", |s| {
+        s.projects
+            .iter()
+            .any(|p| p.name == "billing" && p.host_app.is_some())
+    })
+    .await;
+    let billing = snap
+        .projects
+        .iter()
+        .find(|p| p.name == "billing")
+        .unwrap()
+        .id
+        .clone();
+    let member = |project: &mast_contract::ProjectId, depends_on: Vec<mast_contract::ProjectId>| {
+        mast_contract::WorkspaceMember {
+            project: project.clone(),
+            depends_on,
+        }
+    };
+    // Layers: [billing, wsa], [wsb]. wsb needs the native member; wsa,
+    // sharing its layer, does not.
+    let ws = save_workspace(
+        &rig,
+        vec![
+            member(&rig.ids["wsa"], vec![]),
+            member(&billing, vec![]),
+            member(&rig.ids["wsb"], vec![billing.clone()]),
+        ],
+    )
+    .await;
+
+    let (failure, lines) = start_workspace_collect(&rig.engine, ws).await;
+    let lines = forward_slashes(lines);
+    let failure = failure.expect("the build must fail");
+    assert!(
+        failure.starts_with("internal error: billing start failed: cargo build exited with "),
+        "{failure}\n{lines:#?}"
+    );
+    assert!(
+        failure.ends_with("; not started: wsb"),
+        "{failure}\n{lines:#?}"
+    );
+
+    // The engine's own line from the native start, and cargo's output
+    // through it, are both the member's.
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("[billing] Building LaravelRust for http://")),
+        "{lines:#?}"
+    );
+    let located: Vec<&String> = lines.iter().filter(|l| l.contains("src/main.rs")).collect();
+    assert!(
+        !located.is_empty(),
+        "cargo names the file it stopped at: {lines:#?}"
+    );
+    assert!(
+        located.iter().all(|l| l.starts_with("[billing] ")),
+        "{located:#?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("invoice_total is missing") && l.starts_with("[billing] ")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("[billing] start failed: cargo build exited with ")),
+        "{lines:#?}"
+    );
+
+    // The label is the native member's alone: it is not doubled, and the
+    // compose member beside it reads as before.
+    assert!(
+        !lines.iter().any(|l| l.starts_with("[billing] [")),
+        "{lines:#?}"
+    );
+    assert!(lines.iter().any(|l| l == "[wsa] start…"), "{lines:#?}");
+    assert!(lines.iter().any(|l| l == "[wsa] ready"), "{lines:#?}");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l == "[wsb] not started — waits on billing"),
+        "{lines:#?}"
+    );
+    assert_eq!(
+        rig.runner.call_names(),
+        vec!["wsa"],
+        "compose ran for wsa only"
+    );
+}
+
+/// A step's members start side by side, three at a time and in the step's
+/// order, and a failure among them still skips only what depends on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn workspace_step_starts_members_side_by_side_three_at_a_time() {
+    let tmp = tempfile::tempdir().unwrap();
+    let step = ["wsa", "wsb", "wsc", "wsd", "wse", "wsf"];
+    let rig = workspace_rig_with(
+        &tmp,
+        RigSpec {
+            names: &["wsa", "wsb", "wsc", "wsd", "wse", "wsf", "wsx", "wsy"],
+            fail_on: &["wsb"],
+            delay: Duration::from_millis(300),
+            ..Default::default()
+        },
+    )
+    .await;
+    // Layers: [wsa..wsf], [wsx, wsy]. wsx needs the member that fails.
+    let mut edges: Vec<(&str, &[&str])> = step.iter().map(|n| (*n, &[][..])).collect();
+    edges.push(("wsx", &["wsb"]));
+    edges.push(("wsy", &["wsc"]));
+    let ws = save_workspace(&rig, rig_members(&rig, &edges)).await;
+
+    let (failure, lines) = start_workspace_collect(&rig.engine, ws).await;
+    assert_eq!(
+        failure.as_deref(),
+        Some("internal error: wsb start failed (exit 1); not started: wsx"),
+        "{lines:#?}"
+    );
+    assert_eq!(rig.runner.peak_in_flight(), 3, "three at a time, never more: {lines:#?}");
+    let calls = rig.runner.call_names();
+    // The first three launched are the first three in the step's order: the
+    // fourth waits for a free slot.
+    let order = step_order(&rig, &step);
+    assert_eq!(sorted(calls[..3].to_vec()), sorted(order[..3].to_vec()), "{calls:?}");
+    assert_eq!(sorted(calls[..6].to_vec()), sorted(step.to_vec()), "{calls:?}");
+    assert_eq!(calls[6..], ["wsy"]);
+    assert!(lines.iter().any(|l| l == "[wsx] not started — waits on wsb"), "{lines:#?}");
+    assert!(lines.iter().any(|l| l == "[wsc] ready"), "{lines:#?}");
+}
+
+/// Readiness is waited for across the whole step at once: two members that
+/// never get Ready cost one ready_timeout, not two.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_of_never_ready_members_waits_one_ready_timeout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let timeout = Duration::from_millis(1500);
+    let rig = workspace_rig_with(
+        &tmp,
+        RigSpec { never_ready: &["wsa", "wsb"], ready_timeout: timeout, ..Default::default() },
+    )
+    .await;
+    let ws =
+        save_workspace(&rig, rig_members(&rig, &[("wsa", &[]), ("wsb", &[]), ("wsc", &["wsa"])]))
+            .await;
+
+    let began = Instant::now();
+    let (failure, lines) = start_workspace_collect(&rig.engine, ws).await;
+    let took = began.elapsed();
+    let failure = failure.expect("the start must fail");
+    let reasons = failure
+        .strip_prefix("internal error: ")
+        .and_then(|f| f.strip_suffix("; not started: wsc"))
+        .unwrap_or_else(|| panic!("{failure}\n{lines:#?}"));
+    assert_eq!(
+        sorted(reasons.split("; ").collect()),
+        vec!["wsa did not become ready in time", "wsb did not become ready in time"]
+    );
+    assert!(took >= timeout, "{took:?}");
+    assert!(took < timeout * 2 - Duration::from_millis(400), "waited one at a time: {took:?}");
+}
+
+/// rustc writes `src\main.rs` on Windows; the labels are what is under test.
+fn forward_slashes(lines: Vec<String>) -> Vec<String> {
+    lines.into_iter().map(|l| l.replace('\\', "/")).collect()
+}
+
+/// A failing native Laravel Rust app whose build needs no network: the
+/// framework is a path stub. `blank_lines` pushes the error down the file,
+/// so two such apps' cargo output can be told apart.
+fn failing_native_project(root: &Path, name: &str, blank_lines: usize, error: &str) -> String {
+    let dir = root.join(name);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::create_dir_all(dir.join("stub/src")).unwrap();
+    std::fs::write(
+        dir.join("stub/Cargo.toml"),
+        "[package]\nname='laravel-rust'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("stub/src/lib.rs"), "").unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        format!(
+            "[package]\nname='{name}'\nversion='0.1.0'\nedition='2024'\n\
+             [dependencies]\nlaravel-rust={{path='stub'}}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.rs"),
+        format!("{}compile_error!(\"{error}\");\n", "\n".repeat(blank_lines)),
+    )
+    .unwrap();
+    dir.display().to_string()
+}
+
+/// Two native members building side by side keep their own labels: the
+/// label is per member, not one slot for the whole run.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_members_building_side_by_side_keep_their_own_labels() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rig = workspace_rig_with(&tmp, RigSpec { names: &["wsa"], ..Default::default() }).await;
+    for (name, blank, error) in
+        [("billing", 0, "invoice_total is missing"), ("ledger", 2, "ledger_balance is missing")]
+    {
+        let path = failing_native_project(tmp.path(), name, blank, error);
+        run_action(&rig.engine, Action::ImportProject { path }).await;
+    }
+    let snap = wait_until(&rig.engine, "native members", |s| {
+        ["billing", "ledger"]
+            .iter()
+            .all(|n| s.projects.iter().any(|p| p.name == *n && p.host_app.is_some()))
+    })
+    .await;
+    let id = |name: &str| snap.projects.iter().find(|p| p.name == name).unwrap().id.clone();
+    let members = ["billing", "ledger"]
+        .iter()
+        .map(|n| mast_contract::WorkspaceMember { project: id(n), depends_on: vec![] })
+        .chain([mast_contract::WorkspaceMember {
+            project: rig.ids["wsa"].clone(),
+            depends_on: vec![],
+        }])
+        .collect();
+    let ws = save_workspace(&rig, members).await;
+
+    let (failure, lines) = start_workspace_collect(&rig.engine, ws).await;
+    let lines = forward_slashes(lines);
+    let failure = failure.expect("both builds must fail");
+    for name in ["billing", "ledger"] {
+        assert!(
+            failure.contains(&format!("{name} start failed: cargo build exited with ")),
+            "{failure}\n{lines:#?}"
+        );
+    }
+    // Both builds were under way at once — the case one shared label got
+    // wrong.
+    let first_failure = lines.iter().position(|l| l.contains("start failed")).unwrap();
+    for name in ["billing", "ledger"] {
+        let building = format!("[{name}] Building LaravelRust for http://");
+        let at = lines.iter().position(|l| l.starts_with(&building));
+        assert!(at.is_some_and(|at| at < first_failure), "{lines:#?}");
+    }
+    // Every line that locates an error, or names the crate that failed,
+    // carries the label of the member it came from.
+    for (name, located, message) in [
+        ("billing", "src/main.rs:1:", "invoice_total is missing"),
+        ("ledger", "src/main.rs:3:", "ledger_balance is missing"),
+    ] {
+        let label = format!("[{name}] ");
+        let crate_failed = format!("could not compile `{name}`");
+        for needle in [located, message, crate_failed.as_str()] {
+            let found: Vec<&String> = lines.iter().filter(|l| l.contains(needle)).collect();
+            assert!(!found.is_empty(), "no line has {needle:?}: {lines:#?}");
+            assert!(found.iter().all(|l| l.starts_with(&label)), "{needle:?}: {found:#?}");
+        }
+    }
+    assert!(
+        lines
+            .iter()
+            .filter(|l| l.contains("src/main.rs"))
+            .all(|l| l.starts_with("[billing] ") || l.starts_with("[ledger] ")),
+        "{lines:#?}"
+    );
+    assert!(!lines.iter().any(|l| l.starts_with("[billing] [") || l.starts_with("[ledger] [")));
+    assert!(lines.iter().any(|l| l == "[wsa] start…"), "{lines:#?}");
+}
+
+/// A run of `n` consecutive ports below the ephemeral range, where the
+/// port-0 listeners of tests running alongside never land, free on every
+/// address the engine's preflight probes. The start is random — not derived
+/// from the pid, which would put two test processes started together on
+/// neighbouring runs — and each call in this process gets a run of its own.
+fn free_port_run(n: u16) -> u16 {
+    use std::hash::{BuildHasher, Hasher};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    static CURSOR: Mutex<u16> = Mutex::new(0);
+    let free = |port: u16| {
+        let addrs: [IpAddr; 4] = [
+            Ipv4Addr::UNSPECIFIED.into(),
+            Ipv4Addr::LOCALHOST.into(),
+            Ipv6Addr::UNSPECIFIED.into(),
+            Ipv6Addr::LOCALHOST.into(),
+        ];
+        addrs.iter().all(|addr| match std::net::TcpListener::bind((*addr, port)) {
+            Ok(_) => true,
+            Err(e) => e.kind() != std::io::ErrorKind::AddrInUse,
+        })
+    };
+    let mut cursor = CURSOR.lock().unwrap();
+    if *cursor == 0 {
+        let random = std::collections::hash_map::RandomState::new().build_hasher().finish();
+        *cursor = 20_000 + (random % 9_000) as u16;
+    }
+    loop {
+        let base = *cursor;
+        *cursor = if base > 29_000 { 20_000 } else { base + n + 8 };
+        if (base..base + n).all(free) {
+            return base;
+        }
+    }
+}
+
+/// Workspace members whose compose file publishes `${VITE_PORT:-default}`,
+/// one step, with a runner whose Up binds the member's port the way compose
+/// would — and fails, like compose, when it is already taken.
+async fn port_rig(tmp: &tempfile::TempDir, defaults: &[(&str, u16)]) -> WorkspaceRig {
+    let mut dirs = Vec::new();
+    for (name, default) in defaults {
+        let dir = make_project(tmp.path(), name);
+        std::fs::write(
+            dir.join("compose.yaml"),
+            format!(
+                "services:\n  app:\n    image: alpine:latest\n    ports:\n      \
+                 - '${{VITE_PORT:-{default}}}:5173'\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join(".env"), "APP_NAME=ports\n").unwrap();
+        dirs.push((dir, *default));
+    }
+    let bound = Arc::new(Mutex::new(Vec::new()));
+    let defaults_by_dir = dirs.clone();
+    let runner = FakeRunner::with_behavior(
+        Duration::from_millis(200),
+        "up",
+        Box::new(move |dir, verb| {
+            if verb != LifecycleVerb::Up {
+                return 0;
+            }
+            let default = defaults_by_dir.iter().find(|(d, _)| d == dir).unwrap().1;
+            let port = mast_compose::parse_env_file(&dir.join(".env"))
+                .get("VITE_PORT")
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(default);
+            match std::net::TcpListener::bind(("127.0.0.1", port)) {
+                Ok(listener) => {
+                    bound.lock().unwrap().push(listener);
+                    0
+                }
+                Err(_) => 1,
+            }
+        }),
+    );
+    let engine =
+        test_engine_with(tmp.path(), Arc::new(FakeConnector(FakeAdapter::new())), runner.clone());
+    engine.start();
+    for (dir, _) in &dirs {
+        run_action(&engine, Action::ImportProject { path: dir.to_string_lossy().into() }).await;
+    }
+    // Ports are only moved once the model says they are published.
+    wait_until(&engine, "models resolved", |s| {
+        s.projects.len() == dirs.len()
+            && s.projects.iter().all(|p| p.services.iter().any(|svc| svc.name == "app"))
+    })
+    .await;
+    let ids = engine.snapshot().projects.iter().map(|p| (p.name.clone(), p.id.clone())).collect();
+    WorkspaceRig { engine, runner, ids }
+}
+
+fn vite_port(tmp: &tempfile::TempDir, name: &str) -> Option<u16> {
+    mast_compose::parse_env_file(&tmp.path().join(name).join(".env"))
+        .get("VITE_PORT")
+        .and_then(|p| p.parse().ok())
+}
+
+/// Two members of one step that publish the same host port: the later one
+/// waits until the earlier one has its port, then its preflight moves it —
+/// what starting them one at a time always did.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_keeps_members_that_publish_the_same_port_apart() {
+    if !compose_cli_available().await {
+        eprintln!("skipping: docker compose CLI not available");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let port = free_port_run(4);
+    let rig = port_rig(&tmp, &[("porta", port), ("portb", port)]).await;
+    let ws = save_workspace(&rig, rig_members(&rig, &[("porta", &[]), ("portb", &[])])).await;
+
+    let (failure, lines) = start_workspace_collect(&rig.engine, ws).await;
+    assert_eq!(failure, None, "{lines:#?}");
+    assert_eq!(rig.runner.peak_in_flight(), 1, "they started side by side: {lines:#?}");
+    // The earlier in the step keeps the port; the later one moved.
+    let order = step_order(&rig, &["porta", "portb"]);
+    assert_eq!(vite_port(&tmp, order[0]), None);
+    let moved = vite_port(&tmp, order[1]).expect("the later member moved");
+    assert_ne!(moved, port);
+    let said = format!("[{}] port {port} is already in use — moved VITE_PORT to {moved}", order[1]);
+    assert!(lines.iter().any(|l| l.starts_with(&said)), "{lines:#?}");
+}
+
+/// Two members pushed off different ports by something outside the
+/// workspace start side by side, and must not both move to the same free
+/// port: each sees the move the other made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_never_moves_two_members_onto_the_same_port() {
+    if !compose_cli_available().await {
+        eprintln!("skipping: docker compose CLI not available");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    // port and port + 1 are squatted: the first free port either member
+    // finds is port + 2.
+    let (port, _squatters) = loop {
+        let port = free_port_run(4);
+        let squat = |p: u16| std::net::TcpListener::bind(("127.0.0.1", p)).ok();
+        if let (Some(a), Some(b)) = (squat(port), squat(port + 1)) {
+            break (port, [a, b]);
+        }
+    };
+    let rig = port_rig(&tmp, &[("racea", port), ("raceb", port + 1)]).await;
+    let ws = save_workspace(&rig, rig_members(&rig, &[("racea", &[]), ("raceb", &[])])).await;
+
+    let (failure, lines) = start_workspace_collect(&rig.engine, ws).await;
+    assert_eq!(failure, None, "{lines:#?}");
+    assert_eq!(rig.runner.peak_in_flight(), 2, "different ports start together: {lines:#?}");
+    let (a, b) = (vite_port(&tmp, "racea").unwrap(), vite_port(&tmp, "raceb").unwrap());
+    assert_ne!(a, b, "{lines:#?}");
+    assert!(a > port + 1 && b > port + 1, "{a} {b}");
 }
 
 /// Start a workspace and collect (failure, output lines).
@@ -2965,7 +3724,9 @@ async fn a_stale_app_url_is_found_and_repaired() {
 #[tokio::test(flavor = "multi_thread")]
 async fn manifest_commands_appear_run_shadow_and_never_persist() {
     let tmp = tempfile::tempdir().unwrap();
-    let project = make_project(tmp.path(), "manifested");
+    let project = tmp.path().join("manifested");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("Cargo.toml"), "[dependencies]\nlaravel-rust = \"0.1\"\n").unwrap();
     std::fs::write(
         project.join("mast.yml"),
         "commands:\n\
@@ -2985,6 +3746,8 @@ async fn manifest_commands_appear_run_shadow_and_never_persist() {
     })
     .await;
     let pid = snap.projects[0].id.clone();
+    assert!(snap.projects[0].resolution_error.is_none());
+    assert_eq!(snap.projects[0].framework, Some(mast_contract::Framework::LaravelRust));
     let vite = snap.projects[0].commands.iter().find(|c| c.name == "vite").unwrap();
     assert!(vite.auto_start && vite.from_manifest);
 
@@ -3857,4 +4620,126 @@ async fn a_running_command_is_published_refused_twice_and_stoppable_by_anyone() 
 
     // Stopping what is not running is a no-op, not a failure.
     run_action(&engine, Action::StopProjectCommand { id: pid, name: "nothing".into() }).await;
+}
+
+// Native apps must work with no Docker daemon. Even a second checkout with
+// the same preferred port must get a listener of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_go_import_and_url_history_without_docker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("go-app");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("go.mod"), "module app\nrequire (\n go.laravel.com v0.4.0\n)\n")
+        .unwrap();
+    let engine = test_engine(tmp.path(), Arc::new(DeadConnector));
+    engine.start();
+    run_action(&engine, Action::ImportProject { path: project.display().to_string() }).await;
+    let snap = wait_until(&engine, "Go host project", |s| {
+        s.projects.first().is_some_and(|p| p.host_app.is_some())
+    })
+    .await;
+    let p = &snap.projects[0];
+    assert_eq!(p.framework, Some(mast_contract::Framework::LaravelGo));
+    assert!(p.resolution_error.is_none());
+    assert_eq!(p.status, ProjectStatus::Stopped);
+    assert_eq!(p.processes.len(), 4);
+    for key in ["DATABASE_URL", "REDIS_URL"] {
+        run_action(
+            &engine,
+            Action::SetEnvVar {
+                id: p.id.clone(),
+                key: key.into(),
+                value: "postgres://app:synthetic-value@localhost/app".into(),
+            },
+        )
+        .await;
+    }
+    let report = engine.env_report(&p.id).await.unwrap();
+    assert_eq!(report.entries.iter().filter(|e| e.secret).count(), 2);
+    assert!(!format!("{:?}", engine.history_recent()).contains("synthetic-value"));
+    run_action(&engine, Action::ConfigureHost { id: p.id.clone(), enabled: true, idle_minutes: 0 })
+        .await;
+    assert_eq!(engine.snapshot().projects[0].host_app.as_ref().unwrap().idle_minutes, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_server_binds_rebuilds_and_stops_its_workers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("rust-app");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::create_dir_all(dir.join("stub/src")).unwrap();
+    std::fs::write(
+        dir.join("stub/Cargo.toml"),
+        "[package]\nname='laravel-rust'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("stub/src/lib.rs"), "").unwrap();
+    std::fs::write(dir.join("Cargo.toml"),"[package]\nname='demo'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nlaravel-rust={path='stub'}\n").unwrap();
+    let source = r#"
+        fn main() {
+            if std::env::args().nth(1).as_deref() == Some("queue:work") {
+                loop {std::thread::sleep(std::time::Duration::from_secs(1));}
+            }
+            assert_eq!(std::env::args().nth(1).as_deref(),Some("serve"));
+            let server=std::net::TcpListener::bind(format!("{}:{}",std::env::var("SERVER_HOST").unwrap(),std::env::var("SERVER_PORT").unwrap())).unwrap();
+            for client in server.incoming().flatten() {
+                use std::io::{Read,Write};
+                let mut client=client;
+                let mut bytes=[0;1024];
+                if client.read(&mut bytes).unwrap_or(0)>0 {
+                    let _=client.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                }
+            }
+        }"#;
+    std::fs::write(dir.join("src/main.rs"), source).unwrap();
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let preferred = occupied.local_addr().unwrap().port();
+    let env = format!("SERVER_PORT={preferred}\n");
+    std::fs::write(dir.join(".env"), &env).unwrap();
+    let engine = test_engine(tmp.path(), Arc::new(DeadConnector));
+    engine.start();
+    run_action(&engine, Action::ImportProject { path: dir.display().to_string() }).await;
+    let snap = wait_until(&engine, "rust app", |s| {
+        s.projects.first().is_some_and(|p| p.host_app.is_some())
+    })
+    .await;
+    let id = snap.projects[0].id.clone();
+    run_action(&engine, Action::StartProject { id: id.clone() }).await;
+    let p = &engine.snapshot().projects[0];
+    let url = p.app_url.clone().unwrap();
+    assert_ne!(p.host_app.as_ref().unwrap().port, Some(preferred));
+    assert_eq!(p.status, ProjectStatus::Running);
+    assert_eq!(reqwest::get(&url).await.unwrap().text().await.unwrap(), "ok");
+    assert_eq!(std::fs::read_to_string(dir.join(".env")).unwrap(), env);
+    engine.dispatch(Action::StartProcess { id: id.clone(), process: "queue".into() }).unwrap();
+    wait_until(&engine, "host worker", |s| {
+        s.projects[0].processes.iter().any(|p| p.id == "queue" && p.running)
+    })
+    .await;
+    std::fs::write(dir.join("src/main.rs"), "compile_error!(\"failed build\");").unwrap();
+    wait_until(&engine, "build error", |s| s.projects[0].status == ProjectStatus::Failed).await;
+    std::fs::write(dir.join("src/main.rs"), source).unwrap();
+    let ready =
+        wait_until(&engine, "recovered build", |s| s.projects[0].status == ProjectStatus::Running)
+            .await;
+    assert_eq!(ready.projects[0].app_url.as_deref(), Some(url.as_str()));
+    assert!(
+        ready.projects[0]
+            .host_app
+            .as_ref()
+            .unwrap()
+            .builds
+            .iter()
+            .any(|b| b.success == Some(false))
+    );
+    run_action(&engine, Action::RestartProject { id: id.clone() }).await;
+    wait_until(&engine, "resumed worker", |s| {
+        s.projects[0].processes.iter().any(|p| p.id == "queue" && p.running)
+    })
+    .await;
+    run_action(&engine, Action::StopProject { id }).await;
+    let p = &engine.snapshot().projects[0];
+    assert_eq!(p.status, ProjectStatus::Stopped);
+    assert!(p.host_app.as_ref().unwrap().port.is_none());
+    assert!(p.processes.iter().all(|p| !p.running));
 }

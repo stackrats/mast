@@ -14,9 +14,6 @@
 
 use std::path::Path;
 
-const SECRET_KEY_MARKERS: [&str; 7] =
-    ["PASSWORD", "SECRET", "TOKEN", "_KEY", "APIKEY", "API_KEY", "PRIVATE"];
-
 /// Minimum secret length we redact — shorter values (e.g. "1", "true") would
 /// mangle ordinary output far more than they protect.
 const MIN_SECRET_LEN: usize = 4;
@@ -48,16 +45,23 @@ pub struct Redactor {
 impl Redactor {
     pub fn from_env_file(path: &Path) -> Self {
         let vars = mast_compose::parse_env_file(path);
-        let mut values: Vec<String> = vars
-            .into_iter()
-            .filter(|(key, value)| {
-                let key = key.to_ascii_uppercase();
-                value.len() >= MIN_SECRET_LEN
-                    && !is_placeholder(value)
-                    && SECRET_KEY_MARKERS.iter().any(|marker| key.contains(marker))
-            })
-            .map(|(_, value)| value)
-            .collect();
+        let mut values = Vec::new();
+        for (key, value) in vars {
+            if !mast_laravel::is_secret_key(&key) {
+                continue;
+            }
+            // Drivers sometimes print just the password from a connection URL.
+            if key.to_ascii_uppercase().ends_with("_URL")
+                && let Ok(url) = reqwest::Url::parse(&value)
+                && let Some(password) = url.password()
+                && password.len() >= MIN_SECRET_LEN
+            {
+                values.push(password.to_owned());
+            }
+            if value.len() >= MIN_SECRET_LEN && !is_placeholder(&value) {
+                values.push(value);
+            }
+        }
         values.sort_by_key(|v| std::cmp::Reverse(v.len()));
         values.dedup();
         Self { values }
@@ -165,6 +169,22 @@ mod tests {
             redactor.redact_token("--url=https://x/s3cr3tvaluelong/y"),
             format!("--url=https://x/{REDACTED}/y")
         );
+    }
+
+    #[test]
+    fn connection_urls_and_their_passwords_are_sensitive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = tmp.path().join(".env");
+        let url = "postgres://app:something-private@localhost/db";
+        std::fs::write(
+            &env,
+            format!("DATABASE_URL={url}\nREDIS_URL=redis://:cache-value@localhost"),
+        )
+        .unwrap();
+        let r = Redactor::from_env_file(&env);
+        assert_eq!(r.redact(url), REDACTED);
+        assert_eq!(r.redact_token("something-private"), REDACTED);
+        assert_eq!(r.redact("cache-value"), REDACTED);
     }
 
     #[test]

@@ -782,11 +782,22 @@ impl Engine {
             st.projects
                 .values()
                 .flat_map(|e| {
-                    let app = e
-                        .record
-                        .local_domain
-                        .clone()
-                        .map(|domain| Claim::App(domain, e.record.path.clone(), e.model.clone()));
+                    let app =
+                        e.record.local_domain.clone().map(|domain| match &e.summary.host_app {
+                            Some(app) => Claim::Command(ProxySite {
+                                domain,
+                                target: app.port.map(SiteTarget::Port).unwrap_or_else(|| {
+                                    SiteTarget::Explain(
+                                        "Start this project in Mast to serve it here.".into(),
+                                    )
+                                }),
+                                reverb: app.reverb_port.map(|port| ReverbEndpoint {
+                                    listen_port: port,
+                                    host_port: Some(port),
+                                }),
+                            }),
+                            None => Claim::App(domain, e.record.path.clone(), e.model.clone()),
+                        });
                     let commands = e
                         .record
                         .command_domains
@@ -1244,6 +1255,8 @@ mod tests {
     /// reconcile would have left it.
     fn claim(engine: &Engine, path: &Path, domain: &str, model: ResolvedModel) {
         let record = mast_project::ProjectRecord {
+            host_enabled: None,
+            idle_minutes: None,
             id: "chat".into(),
             path: path.to_path_buf(),
             display_name: "chat".into(),
@@ -1265,6 +1278,31 @@ mod tests {
             manifest: crate::manifest::Manifest::default(),
         };
         engine.inner.state.lock().unwrap().projects.insert(entry.record.id.clone(), entry);
+    }
+
+    #[tokio::test]
+    async fn native_domain_keeps_its_wake_listener_and_uses_the_host_reverb_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_in(dir.path(), crate::acquire_ownership(Some(dir.path().join("lock"))));
+        claim(&engine, dir.path(), "chat.test", model_publishing("postgres", vec![(5433, 5432)]));
+        let update = |port, reverb_port, phase| {
+            let mut st = engine.inner.state.lock().unwrap();
+            let summary = &mut st.projects.get_mut("chat").unwrap().summary;
+            summary.host_app =
+                Some(mast_contract::HostApp { port, reverb_port, phase, ..Default::default() });
+        };
+        update(Some(8101), Some(8084), mast_contract::HostPhase::Running);
+        let body = render_caddyfile(&engine.proxy_sites().await.unwrap());
+        assert!(body.contains("reverse_proxy @reverb host.docker.internal:8084"));
+        assert!(body.contains("reverse_proxy host.docker.internal:8101"));
+        update(Some(8101), None, mast_contract::HostPhase::Sleeping);
+        let body = render_caddyfile(&engine.proxy_sites().await.unwrap());
+        assert!(body.contains("reverse_proxy host.docker.internal:8101"));
+        assert!(!body.contains("@reverb"));
+        update(None, None, mast_contract::HostPhase::Stopped);
+        let body = render_caddyfile(&engine.proxy_sites().await.unwrap());
+        assert!(body.contains("Start this project in Mast"));
+        assert!(!body.contains("reverse_proxy"));
     }
 
     /// A Reverb port published after the domain was enabled reaches the

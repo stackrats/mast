@@ -2622,7 +2622,9 @@ name = "mast-engine"
 version = "0.9.1"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "futures",
+ "getrandom 0.4.3",
  "glob",
  "libc",
  "mast-compose",
@@ -2661,11 +2663,13 @@ name = "mast-project"
 version = "0.9.1"
 dependencies = [
  "dirs 6.0.0",
+ "mast-contract",
  "serde",
  "serde_json",
  "sha2 0.11.0",
  "tempfile",
  "thiserror 2.0.19",
+ "toml 1.1.4+spec-1.1.0",
  "tracing",
 ]
 

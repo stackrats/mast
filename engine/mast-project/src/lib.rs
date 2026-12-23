@@ -4,6 +4,7 @@
 //! app-data dir, keyed by canonical project path. Import writes NOTHING into
 //! the developer's repo. Project-local `.mast/` is a later, explicit opt-in.
 
+use mast_contract::Framework;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -43,6 +44,69 @@ pub fn is_sail_project(dir: &Path) -> bool {
     dir.join("vendor/bin/sail").is_file()
 }
 
+/// Identify an app with a Laravel Rust runtime dependency without running Cargo.
+pub fn is_laravel_rust_project(dir: &Path) -> bool {
+    laravel_rust_dependency(dir).is_some()
+}
+
+pub fn laravel_rust_dependency(dir: &Path) -> Option<String> {
+    let source = std::fs::read_to_string(dir.join("Cargo.toml")).ok()?;
+    let manifest = source.parse::<toml::Table>().ok()?;
+    manifest.get("dependencies")?.as_table()?.iter().find_map(|(name, spec)| {
+        let package = spec.get("package").and_then(toml::Value::as_str).unwrap_or(name);
+        (package == "laravel-rust").then(|| name.clone())
+    })
+}
+
+/// Match actual require directives (single or grouped), never module,
+/// replace or comment text. Discovery must not execute code in the repo.
+fn uses_laravel_go(source: &str) -> bool {
+    let mut block = false;
+    for line in source.lines() {
+        let line = line.split("//").next().unwrap_or_default().trim();
+        let mut fields = line.split_whitespace();
+        let Some(first) = fields.next() else { continue };
+        let module = if block {
+            if first == ")" {
+                block = false;
+                continue;
+            }
+            first
+        } else if first == "require" {
+            let Some(name) = fields.next() else { continue };
+            if name == "(" {
+                block = true;
+                continue;
+            }
+            name
+        } else {
+            continue;
+        };
+        if module.trim_matches(['"', '`']) == "go.laravel.com"
+            && fields.next().is_some_and(|v| v.starts_with('v'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn framework(dir: &Path) -> Option<Framework> {
+    if is_sail_project(dir) || dir.join("artisan").is_file() {
+        Some(Framework::LaravelPhp)
+    } else if is_laravel_rust_project(dir) {
+        Some(Framework::LaravelRust)
+    } else if std::fs::read_to_string(dir.join("go.mod")).is_ok_and(|src| uses_laravel_go(&src)) {
+        Some(Framework::LaravelGo)
+    } else if std::fs::read_to_string(dir.join("composer.json"))
+        .is_ok_and(|src| src.contains("laravel/framework"))
+    {
+        Some(Framework::LaravelPhp)
+    } else {
+        None
+    }
+}
+
 /// Does this look like a Sail project even if `vendor/` is absent (fresh
 /// clone)? Checked via composer.json and compose-file references — cheap
 /// string scans, no parsing.
@@ -77,9 +141,7 @@ pub fn project_warnings(dir: &Path) -> Vec<String> {
     }
     if !dir.join(".env").is_file() && dir.join(".env.example").is_file() {
         warnings.push(
-            ".env is missing (but .env.example exists) — compose interpolation and sail \
-             defaults will not apply until it is created."
-                .to_string(),
+            ".env is missing. Use .env.example to configure this checkout.".to_string(),
         );
     }
     warnings
@@ -114,14 +176,19 @@ pub struct DiscoveredCandidate {
     pub path: PathBuf,
     pub name: String,
     pub is_sail: bool,
+    pub framework: Option<Framework>,
 }
 
-/// Scan watched directories one level deep (plus the directory itself) for compose
-/// projects. Pure fs — callers wrap in `spawn_blocking`.
+/// Scan watched directories one level deep (plus the directory itself) for Compose and
+/// native Laravel projects. Pure fs — callers wrap in `spawn_blocking`.
 pub fn scan_directories(directories: &[PathBuf]) -> Vec<DiscoveredCandidate> {
     let mut out: Vec<DiscoveredCandidate> = Vec::new();
     let mut push = |dir: PathBuf| {
-        if has_compose_file(&dir) || is_sail_project(&dir) {
+        let framework = framework(&dir);
+        if framework.is_some_and(Framework::uses_host)
+            || has_compose_file(&dir)
+            || is_sail_project(&dir)
+        {
             let canonical = strip_verbatim(dir.canonicalize().unwrap_or(dir));
             if out.iter().any(|c| c.path == canonical) {
                 return;
@@ -132,6 +199,7 @@ pub fn scan_directories(directories: &[PathBuf]) -> Vec<DiscoveredCandidate> {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default(),
                 is_sail: is_sail_project(&canonical),
+                framework,
                 path: canonical,
             });
         }
@@ -157,6 +225,11 @@ pub struct ProjectRecord {
     pub id: String,
     pub path: PathBuf,
     pub display_name: String,
+    /// None selects host serving only for projects without a Compose app.
+    #[serde(default)]
+    pub host_enabled: Option<bool>,
+    #[serde(default)]
+    pub idle_minutes: Option<u16>,
     pub is_sail: bool,
     /// User-defined commands (M7.5): name → whitespace-split argv line.
     #[serde(default)]
@@ -422,6 +495,8 @@ impl MetadataStore {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             is_sail: is_sail_project(&canonical),
+            host_enabled: None,
+            idle_minutes: None,
             path: canonical,
             commands: Vec::new(),
             local_domain: None,
@@ -608,6 +683,49 @@ mod tests {
         assert_eq!(names, vec!["plain", "sailapp"]);
         assert!(!found[0].is_sail);
         assert!(found[1].is_sail);
+    }
+
+    #[test]
+    fn scan_discovers_laravel_rust_without_compose() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, dependencies) in [
+            ("waypoint", "[dependencies]\nlaravel-rust = \"0.1\"\n"),
+            (
+                "aliased",
+                "[dependencies.framework]\npackage = \"laravel-rust\"\nversion = \"0.1\"\n",
+            ),
+            ("other", "[dev-dependencies]\nlaravel-rust = \"0.1\"\n"),
+        ] {
+            let project = tmp.path().join(name);
+            std::fs::create_dir(&project).unwrap();
+            std::fs::write(project.join("Cargo.toml"), dependencies).unwrap();
+        }
+        let found = scan_directories(&[tmp.path().to_path_buf()]);
+        let names: Vec<_> = found.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["aliased", "waypoint"]);
+        assert!(
+            found.iter().all(
+                |project| project.framework == Some(Framework::LaravelRust) && !project.is_sail
+            )
+        );
+    }
+
+    #[test]
+    fn laravel_go_detection_requires_a_module_dependency() {
+        for manifest in [
+            "module app\nrequire go.laravel.com v0.4.0 // comment",
+            "require (\n  go.laravel.com v0.1.1\n)",
+        ] {
+            assert!(uses_laravel_go(manifest));
+        }
+        for manifest in [
+            "module go.laravel.com",
+            "// require go.laravel.com v1",
+            "replace go.laravel.com => ../local",
+            "require go.laravel.com/other v0.4",
+        ] {
+            assert!(!uses_laravel_go(manifest));
+        }
     }
 
     #[test]

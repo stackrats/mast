@@ -660,6 +660,9 @@ impl Engine {
         project: &ProjectId,
         process: &str,
     ) -> Result<(), ErrorInfo> {
+        if self.is_host(project) {
+            return self.host_worker(handle, op, project, process).await;
+        }
         let def = mast_laravel::processes::process_def(process).ok_or_else(|| {
             ErrorInfo::InvalidInput { message: format!("unknown process {process}") }
         })?;
@@ -714,6 +717,9 @@ impl Engine {
         project: &ProjectId,
         process: &str,
     ) -> Result<(), ErrorInfo> {
+        if self.is_host(project) {
+            return self.stop_host_worker(project, process).await;
+        }
         let def = mast_laravel::processes::process_def(process).ok_or_else(|| {
             ErrorInfo::InvalidInput { message: format!("unknown process {process}") }
         })?;
@@ -1136,6 +1142,9 @@ impl Engine {
         verb: LifecycleVerb,
         service: Option<String>,
     ) -> Result<OperationId, ErrorInfo> {
+        if service.is_none() && self.is_host(&project) {
+            return self.dispatch_host(project, verb);
+        }
         let (invocation, redactor, project_name, orphan_container, orphan_running, orphan_remove) = {
             let st = self.inner.state.lock().unwrap();
             let entry = st
@@ -1149,6 +1158,13 @@ impl Engine {
                     .clone()
                     .unwrap_or_else(|| "project not resolved yet".into()),
             })?;
+            if entry.summary.framework.is_some_and(mast_contract::Framework::uses_host) {
+                let dir = &entry.record.path;
+                crate::host_setup::ensure_checkout(
+                    dir,
+                    &mast_compose::parse_env_file(&dir.join(".env")),
+                )?;
+            }
             // An orphaned service (observed container, gone from the compose
             // file) cannot be addressed through compose — its verb goes
             // straight to the docker CLI against the container.
@@ -1850,7 +1866,7 @@ impl Engine {
 /// Where a new project may land: an existing parent directory, a name that
 /// is a safe compose project name, a path nothing occupies yet. Shared by
 /// the create and clone wizards so the two cannot drift.
-fn new_project_target(parent: &str, name: &str) -> Result<PathBuf, ErrorInfo> {
+pub(crate) fn new_project_target(parent: &str, name: &str) -> Result<PathBuf, ErrorInfo> {
     let valid_name = !name.is_empty()
         && name.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
         && name

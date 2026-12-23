@@ -12,6 +12,8 @@ mod db_repair;
 mod diagnostics;
 mod effects;
 mod history;
+mod host;
+mod host_setup;
 mod agent_ops;
 mod agents;
 mod inventory;
@@ -181,6 +183,7 @@ pub(crate) struct Inner {
     patches_tx: broadcast::Sender<EnginePatch>,
     pub(crate) ops: Mutex<HashMap<u64, Arc<OpHandle>>>,
     /// Built-in Laravel supervisors, keyed by project and process name.
+    pub(crate) host_runs: Mutex<HashMap<String, host::HostRun>>,
     pub(crate) process_runs: Mutex<HashMap<(String, String), OperationId>>,
     /// Sail commands this session is running, by the run id their record in
     /// the container carries: (project id, command name).
@@ -285,6 +288,8 @@ fn initial_summary(record: &ProjectRecord) -> ProjectSummary {
         status: ProjectStatus::Stopped,
         compose_project_name: None,
         is_sail: record.is_sail,
+        framework: None,
+        host_app: None,
         services: Vec::new(),
         resolution_error: None,
         warnings: Vec::new(),
@@ -403,6 +408,7 @@ impl Engine {
                 }),
                 patches_tx,
                 ops: Mutex::new(HashMap::new()),
+                host_runs: Mutex::new(HashMap::new()),
                 process_runs: Mutex::new(HashMap::new()),
                 command_runs: Mutex::new(HashMap::new()),
                 command_ops: Mutex::new(HashMap::new()),
@@ -1071,6 +1077,26 @@ impl Engine {
                     Ok(())
                 });
             }
+            Action::CreateHostProject { parent, name, framework, provision } => {
+                let engine = self.clone();
+                let h = handle.clone();
+                self.spawn_operation(id, handle, async move {
+                    engine.create_host(&h, id, &parent, &name, framework, provision).await
+                });
+            }
+            Action::ConfigureHost { id: project, enabled, idle_minutes } => {
+                let engine = self.clone();
+                self.spawn_operation(id, handle, async move {
+                    engine.configure_host(&project, enabled, idle_minutes)
+                });
+            }
+            Action::RunHostTask { id: project, task } => {
+                let engine = self.clone();
+                let h = handle.clone();
+                self.spawn_operation(id, handle, async move {
+                    engine.run_host_task(&h, id, &project, task).await
+                });
+            }
             Action::CreateProject { parent, name, php, services } => {
                 let engine = self.clone();
                 let h = handle.clone();
@@ -1598,6 +1624,7 @@ impl Engine {
             projects: projects.iter().map(|project| project.0.clone()).collect(),
         };
         for project in projects {
+            self.stop_host(project).await;
             for pending in self.cancel_project_operations(project, Some(operation)) {
                 let mut events = self.operation_events(pending)?;
                 tokio::time::timeout(Duration::from_secs(30), async move {

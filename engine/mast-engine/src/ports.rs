@@ -254,6 +254,18 @@ impl crate::Engine {
         .map_err(crate::env_write_error)?;
 
         if !remaps.is_empty() {
+            // Record the moves now instead of waiting for that reconcile:
+            // another start planning its own moves right after this one (a
+            // workspace step starts members side by side) counts this
+            // project's ports as claimed, and must not land on one it just
+            // moved to.
+            if let Some(entry) = self.inner.state.lock().unwrap().projects.get_mut(&project.0) {
+                for (key, port) in &mut entry.host_ports {
+                    if let Some(remap) = remaps.iter().find(|r| r.key == *key && r.from == *port) {
+                        *port = remap.to;
+                    }
+                }
+            }
             // The reconcile re-reads `.env`: app URL, probe port and the
             // collision warnings all follow from it.
             self.hint();

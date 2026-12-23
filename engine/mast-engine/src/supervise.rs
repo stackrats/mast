@@ -421,7 +421,7 @@ fn restart_delay(rapid_exits: u32) -> Duration {
 /// `None` declares the crash loop. A run that stayed up a while resets the
 /// count — a server dying nightly is not the same animal as one dying on
 /// arrival.
-fn on_unexpected_exit(rapid_exits: &mut u32, uptime: Duration) -> Option<Duration> {
+pub(crate) fn on_unexpected_exit(rapid_exits: &mut u32, uptime: Duration) -> Option<Duration> {
     if uptime < RAPID_EXIT {
         *rapid_exits += 1;
     } else {
@@ -436,7 +436,7 @@ fn on_unexpected_exit(rapid_exits: &mut u32, uptime: Duration) -> Option<Duratio
 
 /// Watch the pattern roots and forward the first matching relative path per
 /// debounce window. The returned debouncer must stay alive for the watch to.
-fn watch(
+pub(crate) fn watch(
     run_dir: &Path,
     patterns: &[String],
     changes: mpsc::UnboundedSender<String>,
