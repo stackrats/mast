@@ -1,7 +1,7 @@
-// How the shell's two resizable panels behave when the window is not the size
+// How the shell's resizable panels behave when the window is not the size
 // they were dragged at.
 //
-// Both panels store an absolute pixel size, which is the right model for a
+// Each panel stores an absolute pixel size, which is the right model for a
 // floating window manager: the user picks the window size once, so clamping
 // while the handle is being dragged is the only clamp that ever has to run. A
 // tiling window manager picks the size instead — and re-picks it every time
@@ -14,7 +14,14 @@
 // whole reason these are pure functions of (stored, viewport) instead of
 // something that edits `width` in place.
 
-import { LOGS_MAX_HEIGHT, LOGS_MIN_HEIGHT, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH } from "./prefs";
+import {
+  LOGS_MAX_HEIGHT,
+  LOGS_MIN_HEIGHT,
+  SIDEBAR_MAX_WIDTH,
+  SIDEBAR_MIN_WIDTH,
+  SIDE_PANEL_MAX_WIDTH,
+  SIDE_PANEL_MIN_WIDTH,
+} from "./prefs";
 
 /** The most of the window the sidebar may take while it shares the row with
  * the content pane. Two fifths leaves a 900px window 540px of content — still
@@ -59,6 +66,20 @@ export function sidebarWidth(stored: number, viewportWidth: number): number {
       ? viewportWidth - OVERLAY_PEEK
       : Math.floor(viewportWidth * SIDEBAR_MAX_SHARE);
   return Math.max(SIDEBAR_MIN_WIDTH, Math.min(wanted, ceiling));
+}
+
+/** The most of a page its side panel may take, so the list beside it keeps
+ * enough room to read. */
+export const SIDE_PANEL_MAX_SHARE = 0.6;
+
+/**
+ * The width a drag gives the side panel, for a page this wide. Only the drag
+ * needs it: what is rendered is capped by the same share in CSS, against the
+ * page's live width, so the stored width survives a small window untouched.
+ */
+export function sidePanelWidth(dragged: number, pageWidth: number): number {
+  const ceiling = Math.min(SIDE_PANEL_MAX_WIDTH, Math.floor(pageWidth * SIDE_PANEL_MAX_SHARE));
+  return Math.max(SIDE_PANEL_MIN_WIDTH, Math.min(dragged, ceiling));
 }
 
 /**

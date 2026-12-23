@@ -4,7 +4,7 @@
 // issue leads, and whether a repaired issue is really gone — are tested
 // without mounting anything.
 
-import type { DiagnosticFinding, DiagnosticReport } from "../bindings";
+import type { DiagnosticFinding, DiagnosticReport, RepairOffer } from "../bindings";
 
 /** One row of the issue list. */
 export interface Issue {
@@ -58,6 +58,59 @@ export function orderIssues(
     seen.set(issue.key, n + 1);
     return n === 0 ? issue : { ...issue, key: `${issue.key}#${n}` };
   });
+}
+
+/** A part of the issue list: what has to be fixed, then what is worth a
+ * look, then what is only for your information. */
+export interface IssueGroup {
+  id: "errors" | "warnings" | "notes";
+  title: string;
+  hint: string;
+  issues: Issue[];
+}
+
+/** The ordered issues under their headings, leaving out the empty ones. A
+ * repair for a failed operation is always something to fix: whatever the
+ * severity of its finding, something did go wrong. */
+export function groupIssues(issues: Issue[]): IssueGroup[] {
+  const of = (severity: DiagnosticFinding["severity"]) =>
+    issues.filter((issue) => (issue.fromOperation ? "error" : issue.finding.severity) === severity);
+  const groups: IssueGroup[] = [
+    {
+      id: "errors",
+      title: "To fix",
+      hint: "Errors the checks found, and repairs for operations that failed.",
+      issues: of("error"),
+    },
+    {
+      id: "warnings",
+      title: "Warnings",
+      hint: "Worth a look, not broken.",
+      issues: of("warning"),
+    },
+    { id: "notes", title: "Notes", hint: "For your information.", issues: of("info") },
+  ];
+  return groups.filter((group) => group.issues.length > 0);
+}
+
+/** How a repair's risk reads beside its description. */
+export const riskBadge: Record<
+  RepairOffer["risk"],
+  { label: string; variant: "success" | "warning" | "destructive" }
+> = {
+  safe: { label: "Safe", variant: "success" },
+  caution: { label: "Caution", variant: "warning" },
+  highRisk: { label: "High risk", variant: "destructive" },
+};
+
+/** What an earlier run found, in words. */
+export function runSummary(run: { errors: number; warnings: number }): string {
+  const count = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  const parts = [
+    ...(run.errors ? [count(run.errors, "error")] : []),
+    ...(run.warnings ? [count(run.warnings, "warning")] : []),
+  ];
+  return parts.join(", ") || "clean";
 }
 
 /** After a repair and a fresh run: is the issue still reported? */

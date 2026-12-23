@@ -5,10 +5,13 @@ const {
   name,
   sub = "",
   selected = false,
+  wrap = false,
 } = defineProps<{
   name: string;
   sub?: string;
   selected?: boolean;
+  /** For a name that is a sentence: show all of it, over lines if need be. */
+  wrap?: boolean;
 }>();
 const emit = defineEmits<{ select: [] }>();
 </script>
@@ -40,7 +43,7 @@ const emit = defineEmits<{ select: [] }>();
       <span
         class="flex items-center gap-1.5 text-[13px] font-medium text-slate-800 dark:text-slate-100"
       >
-        <span class="truncate">{{ name }}</span>
+        <span :class="wrap ? 'min-w-0 break-words' : 'truncate'">{{ name }}</span>
         <slot name="badges" />
       </span>
       <span class="block truncate text-[11px] text-slate-500 dark:text-slate-400">
@@ -48,7 +51,13 @@ const emit = defineEmits<{ select: [] }>();
       </span>
     </span>
     <slot name="meta" />
-    <span v-if="$slots.actions" class="flex shrink-0 items-center gap-1" @click.stop>
+    <!-- Room for two buttons whether there are two or one, so what is beside
+         them lines up from row to row. -->
+    <span
+      v-if="$slots.actions"
+      class="flex min-w-15 shrink-0 items-center justify-end gap-1"
+      @click.stop
+    >
       <slot name="actions" />
     </span>
     <span class="flex w-3 shrink-0 items-center justify-center">

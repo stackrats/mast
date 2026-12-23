@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
-import { CodeXml, Database, Hammer, ScrollText } from "lucide-vue-next";
+import { Database, Hammer, ScrollText } from "lucide-vue-next";
 import type { HostTask, ProjectSummary } from "../bindings";
 import { stripAnsi } from "../lib/ansi";
 import { useEngineStore } from "../stores/engine";
@@ -77,10 +77,6 @@ function configure(enabled: boolean, minutes = app.value?.idleMinutes ?? 15) {
 <template>
   <section class="space-y-2 py-1 text-xs">
     <div class="flex flex-wrap items-center gap-2">
-      <span class="inline-flex items-center gap-1.5 font-medium"
-        ><CodeXml class="h-4 w-4" />{{ app ? "Host application" : "Compose application" }}</span
-      >
-      <span v-if="app?.port" class="font-mono text-slate-500">127.0.0.1:{{ app.port }}</span>
       <Button
         v-if="project.composeProjectName"
         size="sm"

@@ -100,7 +100,7 @@ const failures = computed(
       <p v-if="items.length === 0" class="text-slate-400">Nothing left to clean up.</p>
 
       <div v-for="[name, list] in groups" :key="name">
-        <p class="text-[11px] font-medium tracking-wide text-slate-400">{{ name }}</p>
+        <p class="text-[11px] font-medium text-slate-500 dark:text-slate-400">{{ name }}</p>
         <div v-for="item in list" :key="item.key" class="flex items-start gap-2">
           <Checkbox
             v-model="ticked[item.key]"

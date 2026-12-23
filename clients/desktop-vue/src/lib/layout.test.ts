@@ -1,7 +1,21 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { SIDEBAR_OVERLAY_BELOW, logsHeight, sidebarMode, sidebarWidth } from "./layout";
-import { LOGS_MAX_HEIGHT, LOGS_MIN_HEIGHT, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH } from "./prefs";
+import {
+  SIDEBAR_OVERLAY_BELOW,
+  SIDE_PANEL_MAX_SHARE,
+  logsHeight,
+  sidePanelWidth,
+  sidebarMode,
+  sidebarWidth,
+} from "./layout";
+import {
+  LOGS_MAX_HEIGHT,
+  LOGS_MIN_HEIGHT,
+  SIDEBAR_MAX_WIDTH,
+  SIDEBAR_MIN_WIDTH,
+  SIDE_PANEL_MAX_WIDTH,
+  SIDE_PANEL_MIN_WIDTH,
+} from "./prefs";
 
 // The window sizes a tiling manager actually hands out: a 1920px screen split
 // two ways, three ways, and a quarter tile.
@@ -66,6 +80,22 @@ describe("sidebarMode", () => {
     expect(sidebarMode(SIDEBAR_OVERLAY_BELOW - 1)).toBe("overlay");
     expect(sidebarMode(QUARTER)).toBe("overlay");
     expect(sidebarMode(320)).toBe("overlay");
+  });
+});
+
+describe("sidePanelWidth", () => {
+  it("follows the pointer inside its range", () => {
+    expect(sidePanelWidth(420, 1400)).toBe(420);
+  });
+
+  it("stops at the smallest and largest widths", () => {
+    expect(sidePanelWidth(10, 1400)).toBe(SIDE_PANEL_MIN_WIDTH);
+    expect(sidePanelWidth(-200, 1400)).toBe(SIDE_PANEL_MIN_WIDTH);
+    expect(sidePanelWidth(5000, 4000)).toBe(SIDE_PANEL_MAX_WIDTH);
+  });
+
+  it("leaves the list its share of a small page", () => {
+    expect(sidePanelWidth(SIDE_PANEL_MAX_WIDTH, 800)).toBe(800 * SIDE_PANEL_MAX_SHARE);
   });
 });
 

@@ -7,15 +7,17 @@
 // is stop — starting a project is a decision you make from the project, but
 // stopping one is a decision you make by comparison.
 import { computed } from "vue";
-import { CircleStop, Moon } from "lucide-vue-next";
+import { Gauge, Moon } from "lucide-vue-next";
 
 import type { ProjectId } from "../bindings";
 import { keyLabel } from "../lib/shortcuts";
 import { statusDot } from "../lib/status";
+import { cardClass, cardTitleClass } from "../lib/surface";
 import { fleetRows, formatBytes, formatCores, QUIET_CORES_PER_CONTAINER } from "../lib/usage";
 import { useEngineStore } from "../stores/engine";
 import Badge from "./ui/Badge.vue";
 import Button from "./ui/Button.vue";
+import RunControls from "./ui/RunControls.vue";
 import Tooltip from "./ui/Tooltip.vue";
 
 const store = useEngineStore();
@@ -58,17 +60,14 @@ function stopQuiet() {
   }
 }
 
-const cellClass = "px-3 py-2 text-sm";
+const cellClass = "px-3 py-1.5 text-[13px]";
 </script>
 
 <template>
-  <section
-    v-if="rows.length > 0"
-    class="rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900"
-  >
-    <header class="flex flex-wrap items-center justify-between gap-3 px-3 py-2.5">
-      <div class="flex items-baseline gap-2">
-        <h2 class="text-sm font-medium text-slate-900 dark:text-slate-100">Fleet</h2>
+  <section v-if="rows.length > 0" :class="cardClass">
+    <header class="flex flex-wrap items-center justify-between gap-x-3 pr-3">
+      <div class="flex flex-wrap items-center">
+        <h2 :class="cardTitleClass"><Gauge class="h-3.5 w-3.5 text-slate-400" /> Fleet</h2>
         <p class="text-xs text-slate-500 tabular-nums dark:text-slate-400">
           {{ active.length }} of {{ rows.length }} up
           <template v-if="active.length > 0">
@@ -122,8 +121,8 @@ const cellClass = "px-3 py-2 text-sm";
             :aria-label="`Open ${row.project.name}`"
             class="cursor-pointer border-t border-slate-100 hover:bg-slate-50 focus-visible:bg-slate-50 focus-visible:outline-none dark:border-slate-800/70 dark:hover:bg-slate-800/40 dark:focus-visible:bg-slate-800/40"
             @click="open(row.project.id)"
-            @keydown.enter="open(row.project.id)"
-            @keydown.space.prevent="open(row.project.id)"
+            @keydown.enter.self="open(row.project.id)"
+            @keydown.space.self.prevent="open(row.project.id)"
           >
             <td :class="cellClass">
               <span class="flex min-w-0 items-center gap-2">
@@ -163,17 +162,14 @@ const cellClass = "px-3 py-2 text-sm";
               {{ formatBytes(row.memoryBytes) }}
             </td>
             <td :class="[cellClass, 'text-right']">
-              <Button
+              <RunControls
                 v-if="!store.readOnly"
-                variant="ghost"
-                size="sm"
-                :disabled="busy(row.project.id)"
-                :aria-label="`Stop ${row.project.name}`"
-                @click.stop="stop(row.project.id)"
-              >
-                <CircleStop class="h-3.5 w-3.5 text-red-600 dark:text-red-400" />
-                Stop
-              </Button>
+                class="justify-end"
+                :name="row.project.name"
+                stop
+                :pending="busy(row.project.id)"
+                @stop="stop(row.project.id)"
+              />
             </td>
           </tr>
         </tbody>

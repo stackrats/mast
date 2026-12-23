@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import {
-  ArrowLeft,
   ArrowRight,
-  CircleStop,
   Ellipsis,
+  Folder,
+  Gauge,
   Info,
   ListOrdered,
   Loader2,
@@ -29,10 +29,12 @@ import {
 } from "reka-ui";
 
 import type { ProjectId, WorkspaceSummary } from "../bindings";
-import { iconButtonClass, menuContentClass, menuItemClass } from "../lib/menu";
+import { menuContentClass, menuItemClass } from "../lib/menu";
 import { failureExcerpt, refLabel, sourceRef } from "../lib/memberOutput";
+import { walkRows } from "../lib/outlineKeys";
 import { loadWorkspaceView, saveWorkspaceView, type WorkspaceView } from "../lib/prefs";
 import { nativeLabel, statusDot } from "../lib/status";
+import { groupLabelClass, panelTitleClass } from "../lib/surface";
 import { formatBytes, formatCores, rollupByProject, rollupByWorkspace } from "../lib/usage";
 import { fitNodeWidth, lineage, mapLayout, NODE_HEIGHT } from "../lib/workspaceMap";
 import { type Readiness, readiness, readinessLabel, startSteps } from "../lib/workspaceOrder";
@@ -41,10 +43,13 @@ import NetworkAttachDialog from "./NetworkAttachDialog.vue";
 import RecentActivity from "./RecentActivity.vue";
 import SnapshotsCard from "./SnapshotsCard.vue";
 import AnsiText from "./ui/AnsiText.vue";
-import Badge from "./ui/Badge.vue";
 import Button from "./ui/Button.vue";
 import Hint from "./ui/Hint.vue";
 import OutlineRow from "./ui/OutlineRow.vue";
+import PageHeader from "./ui/PageHeader.vue";
+import RunControls from "./ui/RunControls.vue";
+import SidePanel from "./ui/SidePanel.vue";
+import SidePanelTitle from "./ui/SidePanelTitle.vue";
 import Tooltip from "./ui/Tooltip.vue";
 
 const { workspace } = defineProps<{ workspace: WorkspaceSummary }>();
@@ -178,17 +183,21 @@ function isDown(id: ProjectId): boolean {
   return ["stopped", "failed"].includes(memberState(id)?.status ?? "stopped");
 }
 
-function startOrStop(id: ProjectId) {
-  if (isDown(id)) {
-    void store.runLifecycle(id, "start", { type: "startProject", id });
-  } else {
-    void store.runLifecycle(id, "stop", { type: "stopProject", id });
-  }
+function lifecycle(id: ProjectId, verb: "start" | "restart" | "stop") {
+  const type = { start: "startProject", restart: "restartProject", stop: "stopProject" } as const;
+  void store.runLifecycle(id, verb, { type: type[verb], id });
 }
 
 function startWorkspace() {
   void store.runLifecycle(workspace.id, "start workspace", {
     type: "startWorkspace",
+    id: workspace.id,
+  });
+}
+
+function stopWorkspace() {
+  void store.runLifecycle(workspace.id, "stop workspace", {
+    type: "stopWorkspace",
     id: workspace.id,
   });
 }
@@ -434,7 +443,9 @@ function onKeydown(event: KeyboardEvent) {
   if (event.key === "Escape" && inspected.value) {
     event.preventDefault();
     clearInspected();
+    return;
   }
+  walkRows(event);
 }
 </script>
 
@@ -443,48 +454,45 @@ function onKeydown(event: KeyboardEvent) {
        order as a list), whatever is selected on the right, and the run's
        output underneath in the logs panel. -->
   <div class="@container flex min-h-0 flex-1 flex-col" @keydown="onKeydown">
-    <header
-      class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-slate-200 px-5 pt-4 pb-3 dark:border-slate-800"
-    >
-      <div class="min-w-0 flex-1 basis-80">
-        <div class="flex items-center gap-2 overflow-hidden">
-          <!-- A dot, not a chip: the header has little room, and the counts
+    <PageHeader :title="workspace.name">
+      <template #lead>
+        <!-- A dot, not a chip: the header has little room, and the counts
                are on the line below. -->
-          <Tooltip :text="statusText">
+        <Tooltip :text="statusText">
+          <span
+            class="flex w-3 shrink-0 items-center justify-center"
+            role="img"
+            :aria-label="statusText"
+          >
+            <Loader2 v-if="opRunning" class="h-3 w-3 animate-spin text-amber-500" />
             <span
-              class="flex w-3 shrink-0 items-center justify-center"
-              role="img"
-              :aria-label="statusText"
-            >
-              <Loader2 v-if="opRunning" class="h-3 w-3 animate-spin text-amber-500" />
-              <span
-                v-else
-                class="h-2 w-2 rounded-full"
-                :class="failedCount ? 'bg-red-500' : statusDot[workspace.status]"
-              />
-            </span>
-          </Tooltip>
-          <h1 class="truncate text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100">
-            {{ workspace.name }}
-          </h1>
-          <Hint
-            text="A workspace groups projects that belong together. Start brings them up in dependency order, waiting for each project to be genuinely ready (healthchecks, then Laravel's /up) before what needs it starts; Stop all shuts down in reverse."
-          />
-        </div>
-        <p class="mt-1 flex min-w-0 items-center gap-1.5 text-xs text-slate-400">
+              v-else
+              class="h-2 w-2 rounded-full"
+              :class="failedCount ? 'bg-red-500' : statusDot[workspace.status]"
+            />
+          </span>
+        </Tooltip>
+      </template>
+      <template #badges>
+        <Hint
+          text="A workspace groups projects that belong together. Start brings them up in dependency order, waiting for each project to be genuinely ready (healthchecks, then Laravel's /up) before what needs it starts; Stop shuts down in reverse."
+        />
+      </template>
+      <template #sub>
+        <span class="truncate">
           {{ workspace.members.length }}
           {{ workspace.members.length === 1 ? "project" : "projects" }}
-          <template v-if="memberProjects.length"> · {{ runningCount }} running </template>
+          <template v-if="memberProjects.length"> · {{ runningCount }} running</template>
           <span v-if="failedCount" class="text-red-600 dark:text-red-400">
             · {{ failedCount }} failed
           </span>
           <template v-if="steps && steps.length">
             · {{ steps.length }} start {{ steps.length === 1 ? "step" : "steps" }}
           </template>
-        </p>
-      </div>
+        </span>
+      </template>
 
-      <div v-if="!store.readOnly" class="flex shrink-0 items-center gap-1.5">
+      <template v-if="!store.readOnly" #actions>
         <Button
           v-if="opRunning"
           variant="destructive"
@@ -495,36 +503,18 @@ function onKeydown(event: KeyboardEvent) {
           <X class="h-3.5 w-3.5" /> {{ op?.cancelling ? "Cancelling…" : "Cancel" }}
         </Button>
         <template v-else>
-          <Tooltip v-if="workspace.status !== 'running'" text="Start the workspace, step by step">
-            <Button
-              variant="outline"
-              size="icon"
-              aria-label="Start workspace"
-              :disabled="!canStartWorkspace"
-              @click="startWorkspace"
-            >
-              <Play class="h-3.5 w-3.5" />
-            </Button>
-          </Tooltip>
-          <Tooltip
-            v-if="workspace.status !== 'stopped'"
-            text="Stop every project, in reverse order"
-          >
-            <Button
-              variant="outline"
-              size="icon"
-              aria-label="Stop all"
-              :disabled="store.busy > 0"
-              @click="
-                store.runLifecycle(workspace.id, 'stop workspace', {
-                  type: 'stopWorkspace',
-                  id: workspace.id,
-                })
-              "
-            >
-              <CircleStop class="h-3.5 w-3.5 text-red-600 dark:text-red-400" />
-            </Button>
-          </Tooltip>
+          <RunControls
+            :name="workspace.name"
+            variant="outline"
+            :start="workspace.status !== 'running'"
+            :stop="workspace.status !== 'stopped'"
+            :disabled="!canStartWorkspace"
+            :stop-disabled="store.busy > 0"
+            start-text="Start the workspace, step by step"
+            stop-text="Stop every project, in reverse order"
+            @start="startWorkspace"
+            @stop="stopWorkspace"
+          />
           <Tooltip text="Edit members and dependencies">
             <Button variant="ghost" size="icon" aria-label="Edit" @click="emit('edit')">
               <Pencil class="h-3.5 w-3.5" />
@@ -551,8 +541,8 @@ function onKeydown(event: KeyboardEvent) {
             </DropdownMenuPortal>
           </DropdownMenuRoot>
         </template>
-      </div>
-    </header>
+      </template>
+    </PageHeader>
 
     <div class="flex min-h-0 flex-1 flex-col overflow-y-auto @3xl:flex-row @3xl:overflow-hidden">
       <!-- The map or the list. Hidden in a narrow window while a member is
@@ -684,7 +674,8 @@ function onKeydown(event: KeyboardEvent) {
                 <span
                   v-for="(x, index) in layout.columns"
                   :key="index"
-                  class="absolute top-0 text-[10px] font-semibold tracking-wide text-slate-400 uppercase"
+                  class="absolute top-0"
+                  :class="groupLabelClass"
                   :style="{ left: `${x}px` }"
                 >
                   Step {{ index + 1 }}
@@ -760,31 +751,16 @@ function onKeydown(event: KeyboardEvent) {
                       {{ projectName(node.id) }}
                     </span>
                     <!-- Quick start or stop without leaving the map. -->
-                    <Tooltip
+                    <RunControls
                       v-if="!store.readOnly"
-                      :text="
-                        isDown(node.id)
-                          ? `Start ${projectName(node.id)}`
-                          : `Stop ${projectName(node.id)}`
-                      "
-                    >
-                      <Button
-                        variant="ghost"
-                        size="iconSm"
-                        class="shrink-0"
-                        :disabled="!canAct(node.id)"
-                        :aria-label="
-                          isDown(node.id)
-                            ? `Start ${projectName(node.id)}`
-                            : `Stop ${projectName(node.id)}`
-                        "
-                        @click.stop="startOrStop(node.id)"
-                        @keydown.stop
-                      >
-                        <Play v-if="isDown(node.id)" class="h-3.5 w-3.5" />
-                        <CircleStop v-else class="h-3.5 w-3.5 text-red-600 dark:text-red-400" />
-                      </Button>
-                    </Tooltip>
+                      :name="projectName(node.id)"
+                      size="iconSm"
+                      :start="isDown(node.id)"
+                      :stop="!isDown(node.id)"
+                      :disabled="!canAct(node.id)"
+                      @start="lifecycle(node.id, 'start')"
+                      @stop="lifecycle(node.id, 'stop')"
+                    />
                   </span>
                   <span class="truncate pr-1.5 text-[11px]" :class="tone[standing(node.id).kind]">
                     {{ nodeLabel(standing(node.id)) }}
@@ -803,10 +779,7 @@ function onKeydown(event: KeyboardEvent) {
               v-for="(step, index) in steps ?? [workspace.members.map((m) => m.project)]"
               :key="index"
             >
-              <p
-                v-if="steps && steps.length > 1"
-                class="px-2.5 pb-1 text-[10px] font-semibold tracking-wide text-slate-400 uppercase"
-              >
+              <p v-if="steps && steps.length > 1" class="px-2.5 pb-1" :class="groupLabelClass">
                 Step {{ index + 1 }}
               </p>
               <OutlineRow
@@ -816,17 +789,7 @@ function onKeydown(event: KeyboardEvent) {
                 :selected="inspectedMember === id"
                 @select="inspect(id)"
               >
-                <template #icon>
-                  <Loader2
-                    v-if="store.hasRunningOp(id) || standing(id).kind === 'starting'"
-                    class="h-3.5 w-3.5 animate-spin text-amber-500"
-                  />
-                  <Moon
-                    v-else-if="standing(id).kind === 'sleeping'"
-                    class="h-3.5 w-3.5 text-sky-500"
-                  />
-                  <span v-else class="h-2 w-2 rounded-full" :class="dot[standing(id).kind]" />
-                </template>
+                <template #icon><Folder class="h-3.5 w-3.5" /></template>
                 <template #sub>
                   <span :class="tone[standing(id).kind]">{{
                     readinessLabel(standing(id), projectName)
@@ -848,22 +811,27 @@ function onKeydown(event: KeyboardEvent) {
                      do. Greyed while something else holds the project, so the
                      list does not shift as runs come and go. -->
                 <template v-if="!store.readOnly" #actions>
-                  <Tooltip
-                    :text="isDown(id) ? `Start ${projectName(id)}` : `Stop ${projectName(id)}`"
-                  >
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      :disabled="!canAct(id)"
-                      :aria-label="
-                        isDown(id) ? `Start ${projectName(id)}` : `Stop ${projectName(id)}`
-                      "
-                      @click="startOrStop(id)"
-                    >
-                      <Play v-if="isDown(id)" class="h-3.5 w-3.5" />
-                      <CircleStop v-else class="h-3.5 w-3.5 text-red-600 dark:text-red-400" />
-                    </Button>
-                  </Tooltip>
+                  <RunControls
+                    :name="projectName(id)"
+                    :start="isDown(id)"
+                    :restart="!isDown(id)"
+                    :stop="!isDown(id)"
+                    :disabled="!canAct(id)"
+                    @start="lifecycle(id, 'start')"
+                    @restart="lifecycle(id, 'restart')"
+                    @stop="lifecycle(id, 'stop')"
+                  />
+                </template>
+                <template #status>
+                  <Loader2
+                    v-if="store.hasRunningOp(id) || standing(id).kind === 'starting'"
+                    class="h-3 w-3 shrink-0 animate-spin text-amber-500"
+                  />
+                  <Moon
+                    v-else-if="standing(id).kind === 'sleeping'"
+                    class="h-3 w-3 shrink-0 text-sky-500"
+                  />
+                  <span v-else class="h-2 w-2 rounded-full" :class="dot[standing(id).kind]" />
                 </template>
               </OutlineRow>
             </li>
@@ -871,81 +839,38 @@ function onKeydown(event: KeyboardEvent) {
         </template>
       </div>
 
-      <!-- The inspector: the selected member, or the workspace as a whole. -->
-      <aside
-        class="shrink-0 space-y-4 border-t border-slate-200 bg-slate-50/70 p-4 text-xs @3xl:w-80 @3xl:overflow-y-auto @3xl:border-t-0 @3xl:border-l dark:border-slate-800 dark:bg-slate-900/40"
+      <!-- The selected member, or the workspace as a whole. -->
+      <SidePanel
+        :back="inspectedMember ? `Back to ${workspace.name}` : undefined"
+        @back="clearInspected"
       >
-        <button
-          v-if="inspectedMember"
-          type="button"
-          class="flex items-center gap-1 text-slate-500 hover:text-slate-800 @3xl:hidden dark:text-slate-400 dark:hover:text-slate-200"
-          @click="clearInspected"
-        >
-          <ArrowLeft class="h-3.5 w-3.5" /> Back to {{ workspace.name }}
-        </button>
-
         <template v-if="inspectedMember && inspectedStanding">
-          <div class="flex items-center gap-2">
-            <span class="flex w-3 shrink-0 items-center justify-center">
+          <SidePanelTitle :name="projectName(inspectedMember)" @close="clearInspected">
+            <template #icon><Folder class="h-4 w-4" /></template>
+            <template #status>
               <Moon v-if="inspectedStanding.kind === 'sleeping'" class="h-3 w-3 text-sky-500" />
-              <span v-else class="h-2 w-2 rounded-full" :class="dot[inspectedStanding.kind]" />
-            </span>
-            <p class="min-w-0 truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
-              {{ projectName(inspectedMember) }}
-            </p>
-            <Badge v-if="stepOf(inspectedMember) >= 0" variant="outline" class="shrink-0">
-              Step {{ stepOf(inspectedMember) + 1 }}
-            </Badge>
-            <span class="ml-auto flex shrink-0 items-center">
-              <Tooltip
-                v-if="!store.readOnly"
-                :text="
-                  isDown(inspectedMember)
-                    ? `Start ${projectName(inspectedMember)}`
-                    : `Stop ${projectName(inspectedMember)}`
-                "
-              >
-                <Button
-                  variant="ghost"
-                  size="iconSm"
-                  :disabled="!canAct(inspectedMember)"
-                  :aria-label="isDown(inspectedMember) ? 'Start' : 'Stop'"
-                  @click="startOrStop(inspectedMember)"
-                >
-                  <Play v-if="isDown(inspectedMember)" class="h-3.5 w-3.5" />
-                  <CircleStop v-else class="h-3.5 w-3.5 text-red-600 dark:text-red-400" />
-                </Button>
-              </Tooltip>
-              <Tooltip v-if="memberLines(inspectedMember).length" text="Its part of the output">
-                <Button
-                  variant="ghost"
-                  size="iconSm"
-                  aria-label="Its output"
-                  @click="store.showMemberOutput(projectName(inspectedMember))"
-                >
-                  <ScrollText class="h-3.5 w-3.5" />
-                </Button>
-              </Tooltip>
-              <Tooltip :text="`Open ${projectName(inspectedMember)}`">
-                <Button
-                  variant="ghost"
-                  size="iconSm"
-                  aria-label="Open project"
-                  @click="store.selection = { kind: 'project', id: inspectedMember }"
-                >
-                  <ArrowRight class="h-3.5 w-3.5" />
-                </Button>
-              </Tooltip>
-            </span>
-            <button
-              type="button"
-              :class="iconButtonClass"
-              aria-label="Close"
-              @click="clearInspected"
-            >
-              <X class="h-3.5 w-3.5" />
-            </button>
-          </div>
+              <span v-else class="h-1.5 w-1.5 rounded-full" :class="dot[inspectedStanding.kind]" />
+            </template>
+            <template #sub>
+              <span :class="tone[inspectedStanding.kind]">{{ nodeLabel(inspectedStanding) }}</span>
+              <template v-if="stepOf(inspectedMember) >= 0">
+                · step {{ stepOf(inspectedMember) + 1 }}
+              </template>
+            </template>
+            <template v-if="!store.readOnly" #actions>
+              <RunControls
+                :name="projectName(inspectedMember)"
+                size="iconSm"
+                :start="isDown(inspectedMember)"
+                :restart="!isDown(inspectedMember)"
+                :stop="!isDown(inspectedMember)"
+                :disabled="!canAct(inspectedMember)"
+                @start="lifecycle(inspectedMember, 'start')"
+                @restart="lifecycle(inspectedMember, 'restart')"
+                @stop="lifecycle(inspectedMember, 'stop')"
+              />
+            </template>
+          </SidePanelTitle>
 
           <p class="text-[13px] leading-relaxed text-slate-600 dark:text-slate-300">
             <template v-for="(part, i) in story" :key="i">
@@ -966,7 +891,7 @@ function onKeydown(event: KeyboardEvent) {
           </div>
 
           <!-- What to do about a failure: the way into the code, then the
-               retry. Everything else is an icon in the title row above. -->
+               retry. -->
           <div
             v-if="inspectedStanding.kind === 'failed' || inspectedStanding.kind === 'blocked'"
             class="flex flex-col gap-1.5"
@@ -1030,22 +955,31 @@ function onKeydown(event: KeyboardEvent) {
                 {{ formatBytes(memberUsage(inspectedMember)!.memoryBytes) }}
               </span>
             </template>
-            <span class="text-slate-500 dark:text-slate-400">Open</span>
-            <button
-              type="button"
-              class="flex items-center gap-1 text-left font-medium text-slate-800 hover:underline dark:text-slate-100"
+          </div>
+
+          <div class="grid grid-cols-2 gap-1.5">
+            <Button
+              variant="outline"
+              size="sm"
               @click="store.selection = { kind: 'project', id: inspectedMember }"
             >
-              {{ projectName(inspectedMember) }}
-              <ArrowRight class="h-3 w-3 text-slate-400" />
-            </button>
+              <ArrowRight class="h-3.5 w-3.5" /> Open project
+            </Button>
+            <Button
+              v-if="memberLines(inspectedMember).length"
+              variant="outline"
+              size="sm"
+              @click="store.showMemberOutput(projectName(inspectedMember))"
+            >
+              <ScrollText class="h-3.5 w-3.5" /> Its output
+            </Button>
           </div>
         </template>
 
         <!-- Nothing selected: the workspace as a whole, then the pieces its
              members share, then what Mast last did to them. -->
         <template v-else>
-          <p class="text-[11px] font-semibold tracking-wide text-slate-400 uppercase">Overview</p>
+          <p :class="panelTitleClass"><Gauge class="h-3.5 w-3.5 text-slate-400" /> Overview</p>
           <div class="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-4 gap-y-2">
             <span class="text-slate-500 dark:text-slate-400">Projects</span>
             <span>
@@ -1087,7 +1021,7 @@ function onKeydown(event: KeyboardEvent) {
           </div>
 
           <div v-if="workspace.members.length">
-            <p class="flex items-center gap-1.5 font-medium text-slate-600 dark:text-slate-300">
+            <p :class="panelTitleClass">
               <Network class="h-3.5 w-3.5 text-slate-400" /> Shared network
               <Hint
                 text="Mast creates one docker network for this workspace so containers from different member projects can talk to each other by service name (e.g. the api project reaching this project's redis). Click a member to preview the compose change that attaches its services — nothing is written without your ok."
@@ -1117,7 +1051,7 @@ function onKeydown(event: KeyboardEvent) {
             <Info class="h-3 w-3" /> Select a member for its details.
           </p>
         </template>
-      </aside>
+      </SidePanel>
     </div>
 
     <NetworkAttachDialog
