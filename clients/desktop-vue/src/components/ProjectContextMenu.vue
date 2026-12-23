@@ -51,7 +51,7 @@ function lifecycle(label: string, type: "startProject" | "stopProject" | "restar
         >
           <Play class="h-3.5 w-3.5 text-slate-400" /> Start
         </ContextMenuItem>
-        <template v-if="summary.status !== 'stopped'">
+        <template v-if="summary.status !== 'stopped' || summary.hostApp?.port">
           <ContextMenuItem
             :class="menuItemClass"
             :disabled="locked"

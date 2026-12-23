@@ -170,6 +170,41 @@ export function saveSidebarCollapsed(collapsed: Record<string, boolean>): void {
   );
 }
 
+// Outline sections folded or unfolded by hand, keyed by section id
+// ("services", "config", …). Both values are kept: sections differ in whether
+// they start open, so only an explicit choice may override that default.
+const OUTLINE_FOLDED_KEY = "mast.outlineFolded";
+
+export function loadOutlineFolded(): Record<string, boolean> {
+  try {
+    const raw = JSON.parse(local?.getItem(OUTLINE_FOLDED_KEY) ?? "{}");
+    if (raw == null || typeof raw !== "object" || Array.isArray(raw)) return {};
+    return Object.fromEntries(
+      Object.entries(raw).filter(([, folded]) => typeof folded === "boolean"),
+    ) as Record<string, boolean>;
+  } catch {
+    return {};
+  }
+}
+
+export function saveOutlineFolded(folded: Record<string, boolean>): void {
+  local?.setItem(OUTLINE_FOLDED_KEY, JSON.stringify(folded));
+}
+
+const WORKSPACE_VIEW_KEY = "mast.workspaceLayout";
+
+/** A workspace drawn as its dependency map, or as the plain start order. */
+export type WorkspaceView = "map" | "list";
+
+/** The map unless the list was picked: a workspace is its dependencies. */
+export function loadWorkspaceView(): WorkspaceView {
+  return local?.getItem(WORKSPACE_VIEW_KEY) === "list" ? "list" : "map";
+}
+
+export function saveWorkspaceView(view: WorkspaceView): void {
+  local?.setItem(WORKSPACE_VIEW_KEY, view);
+}
+
 export const LOGS_MIN_HEIGHT = 96;
 export const LOGS_MAX_HEIGHT = 800;
 

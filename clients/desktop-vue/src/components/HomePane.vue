@@ -16,7 +16,7 @@ import {
 
 import { dockerAdvice } from "../lib/docker";
 import { loadRecentWorkspaces } from "../lib/prefs";
-import { statusBadgeVariant } from "../lib/status";
+import { nativeLabel, statusBadgeVariant } from "../lib/status";
 import { createdName, useEngineStore } from "../stores/engine";
 import FleetTable from "./FleetTable.vue";
 import Badge from "./ui/Badge.vue";
@@ -226,7 +226,7 @@ const scaffolding = computed(() =>
       >
         <span class="truncate">{{ project.name }}</span>
         <Badge :variant="statusBadgeVariant[project.status]" class="shrink-0">
-          {{ project.status }}
+          {{ project.hostApp?.phase ?? project.status }}
         </Badge>
       </button>
     </section>
@@ -282,6 +282,9 @@ const scaffolding = computed(() =>
               candidate.name
             }}</span>
             <Badge v-if="candidate.isSail" variant="outline">Sail</Badge>
+            <Badge v-if="nativeLabel(candidate.framework)" variant="outline" class="normal-case">
+              {{ nativeLabel(candidate.framework) }}
+            </Badge>
           </div>
           <p class="truncate font-mono text-xs text-slate-400">{{ candidate.path }}</p>
         </div>
@@ -301,7 +304,8 @@ const scaffolding = computed(() =>
     >
       <p class="text-sm text-slate-600 dark:text-slate-300">No projects yet.</p>
       <p class="mt-1 text-xs text-slate-400">
-        Add a watched directory in Settings and Mast will discover your Sail projects.
+        Add a watched directory in Settings and Mast will discover Compose, Sail, Laravel Rust and
+        Laravel Go projects.
       </p>
       <Button class="mt-4" variant="outline" @click="emit('openSettings')">
         <Settings class="h-3.5 w-3.5" /> Open settings

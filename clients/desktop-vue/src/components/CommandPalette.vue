@@ -61,6 +61,9 @@ function perform(effect: PaletteEffect) {
     case "agents":
       store.selection = { kind: "agents" };
       break;
+    case "diagnose":
+      store.selection = { kind: "diagnose", project: null };
+      break;
     case "workspace":
       store.selection = { kind: "workspace", id: effect.id };
       break;

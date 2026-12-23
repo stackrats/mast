@@ -11,6 +11,7 @@ import {
   Copy,
   Eraser,
   TextWrap,
+  X,
 } from "lucide-vue-next";
 
 import type { HistoryEntry, LogCapture, ServiceUsage } from "../bindings";
@@ -45,10 +46,13 @@ import {
   outcomeLabel,
 } from "../lib/history";
 import { logsHeight } from "../lib/layout";
+import { memberOf } from "../lib/memberOutput";
 import { loadLogsHeight, loadLogsWrap, saveLogsHeight, saveLogsWrap } from "../lib/prefs";
 import { iconButtonClass } from "../lib/menu";
 import { useEngineStore } from "../stores/engine";
 import { useViewport } from "../lib/viewport";
+import AppLogView from "./AppLogView.vue";
+import ServiceLogsView from "./ServiceLogsView.vue";
 import Badge from "./ui/Badge.vue";
 import Button from "./ui/Button.vue";
 import AnsiText from "./ui/AnsiText.vue";
@@ -105,6 +109,35 @@ const copiedCapture = ref<number | null>(null);
 let copiedTimer: ReturnType<typeof setTimeout> | null = null;
 
 const failures = computed(() => store.history.filter((e) => isFailure(e.outcome)).length);
+
+/** The project whose laravel.log the App log tab reads: the one on screen,
+ * when it is a containerised Laravel app (a host app has no Sail log). */
+const appLogProject = computed(() => {
+  const selection = store.selection;
+  if (selection.kind !== "project") return null;
+  const project = store.projects.find((p) => p.id === selection.id);
+  return project && !project.hostApp ? project : null;
+});
+
+// Leaving for a project with no app log must not strand the panel on a tab
+// that is no longer there.
+watch(appLogProject, (project) => {
+  if (!project && store.logsTab === "applog") store.logsTab = "output";
+});
+
+/** The Output tab's lines: everything, or one workspace member's part of it
+ * with the `[name] ` prefix the tab already names. */
+const shownActivity = computed(() => {
+  const member = store.outputMember;
+  if (!member) return store.activity;
+  return store.activity.flatMap((entry) => {
+    const part = memberOf(entry.line);
+    return part?.member === member ? [{ ...entry, line: part.rest }] : [];
+  });
+});
+
+/** The two tabs that bring their own toolbar and scrolling. */
+const ownView = computed(() => store.logsTab === "logs" || store.logsTab === "applog");
 
 // Opens on CPU descending: the ordering that answers "what do I stop". View
 // state, so it lives in the component rather than the store.
@@ -299,7 +332,19 @@ watch(
     <Tabs v-model="store.logsTab" class="flex min-h-0 flex-1 flex-col">
       <div class="flex items-center justify-between px-2 py-1">
         <TabsList>
-          <TabsTrigger value="output">output</TabsTrigger>
+          <TabsTrigger value="logs">
+            logs
+            <span v-if="store.logs" class="text-slate-400 normal-case"
+              >· {{ store.logs.service }}</span
+            >
+          </TabsTrigger>
+          <TabsTrigger v-if="appLogProject" value="applog">app log</TabsTrigger>
+          <TabsTrigger value="output">
+            output
+            <span v-if="store.outputMember" class="text-slate-400 normal-case"
+              >· {{ store.outputMember }}</span
+            >
+          </TabsTrigger>
           <TabsTrigger value="history">
             history
             <Badge v-if="failures > 0" variant="destructive">{{ failures }}</Badge>
@@ -321,7 +366,10 @@ watch(
               Background ({{ store.backgroundHistoryCount }})
             </Checkbox>
           </Tooltip>
-          <Tooltip :text="wrap ? 'Stop wrapping — scroll sideways instead.' : 'Wrap long lines.'">
+          <Tooltip
+            v-if="!ownView"
+            :text="wrap ? 'Stop wrapping — scroll sideways instead.' : 'Wrap long lines.'"
+          >
             <Button
               variant="ghost"
               size="iconSm"
@@ -330,6 +378,14 @@ watch(
               @click="toggleWrap"
             >
               <TextWrap class="h-3.5 w-3.5" />
+            </Button>
+          </Tooltip>
+          <Tooltip
+            v-if="store.logsTab === 'output' && store.outputMember"
+            :text="`Show every line, not just ${store.outputMember}'s.`"
+          >
+            <Button variant="ghost" size="sm" @click="store.outputMember = null">
+              <X class="h-3.5 w-3.5" /> All output
             </Button>
           </Tooltip>
           <Tooltip v-if="store.logsTab === 'output'" text="Clear the log output.">
@@ -353,18 +409,29 @@ watch(
         </div>
       </div>
 
+      <ServiceLogsView v-if="store.logsTab === 'logs'" class="min-h-0 flex-1" />
+      <AppLogView
+        v-else-if="store.logsTab === 'applog' && appLogProject"
+        :key="appLogProject.id"
+        :project="appLogProject"
+        class="min-h-0 flex-1"
+      />
       <div
+        v-else
         ref="scroller"
         class="min-h-0 flex-1 overflow-y-auto px-3 pb-2 text-xs leading-5"
         :class="[store.logsTab === 'output' ? 'font-mono' : '', wrap ? '' : 'overflow-x-auto']"
         @scroll="onScroll"
       >
         <TabsContent value="output">
-          <p v-if="store.activity.length === 0" class="text-slate-400">
-            No output yet — start, stop and command output streams here.
+          <p v-if="shownActivity.length === 0" class="text-slate-400">
+            <template v-if="store.outputMember"
+              >No output from {{ store.outputMember }} yet.</template
+            >
+            <template v-else>No output yet — start, stop and command output streams here.</template>
           </p>
           <div
-            v-for="entry in store.activity"
+            v-for="entry in shownActivity"
             :key="entry.n"
             :class="[
               lineClass,

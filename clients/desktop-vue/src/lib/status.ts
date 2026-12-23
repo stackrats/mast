@@ -2,7 +2,13 @@
 // across components; a status has to look the same everywhere or the colour
 // stops carrying meaning.
 
-import type { Action, ProjectStatus } from "../bindings";
+import type { Action, Framework, ProjectStatus } from "../bindings";
+
+export function nativeLabel(framework?: Framework | null) {
+  if (framework === "laravelRust") return "Laravel Rust";
+  if (framework === "laravelGo") return "Laravel Go";
+  return null;
+}
 
 export type StatusBadgeVariant = "secondary" | "warning" | "success" | "destructive";
 

@@ -5,7 +5,20 @@
 // drag-to-resize this panel has — and its offcanvas mobile drawer is dead
 // weight in a desktop window.
 import { computed, onBeforeUnmount, ref, watch } from "vue";
-import { Bot, Boxes, ChevronRight, Folder, Home, Loader2, Plus, Search } from "lucide-vue-next";
+import {
+  Activity,
+  Bot,
+  Boxes,
+  ChevronRight,
+  CircleStop,
+  Folder,
+  Home,
+  Loader2,
+  Moon,
+  Play,
+  Plus,
+  Search,
+} from "lucide-vue-next";
 
 import type { ProjectStatus, WorkspaceSummary } from "../bindings";
 import { overview as agentOverview } from "../lib/agents";
@@ -32,7 +45,10 @@ import SidebarMenuItem from "./ui/SidebarMenuItem.vue";
 import SidebarMenuSub from "./ui/SidebarMenuSub.vue";
 import Tooltip from "./ui/Tooltip.vue";
 
-const emit = defineEmits<{ newWorkspace: []; editWorkspace: [ws: WorkspaceSummary] }>();
+const emit = defineEmits<{
+  newWorkspace: [];
+  editWorkspace: [ws: WorkspaceSummary];
+}>();
 const store = useEngineStore();
 
 // What the user last dragged the panel to. Held separately from what gets
@@ -94,7 +110,7 @@ onBeforeUnmount(() => {
 function isSelected(kind: string, id?: string): boolean {
   const sel = store.selection;
   if (sel.kind !== kind) return false;
-  if (kind === "home" || kind === "agents") return true;
+  if (kind === "home" || kind === "agents" || kind === "diagnose") return true;
   return "id" in sel && sel.id === id;
 }
 
@@ -109,6 +125,45 @@ function projectName(id: string): string {
 
 function projectStatus(id: string): ProjectStatus {
   return store.projects.find((p) => p.id === id)?.status ?? "stopped";
+}
+
+/** A host app asleep under idle suspension wakes on its next request: worth
+ * telling apart from stopped, which needs someone to start it. */
+function isSleeping(id: string): boolean {
+  return store.projects.find((p) => p.id === id)?.hostApp?.phase === "sleeping";
+}
+
+/** Projects that failed or came up partly — what a diagnostics run is for. */
+const troubled = computed(() =>
+  store.projects.filter((p) => p.status === "failed" || p.status === "degraded"),
+);
+
+function runningCount(ws: WorkspaceSummary): number {
+  return ws.members.filter((m) => projectStatus(m.project) === "running").length;
+}
+
+/** Quiet while everything is fine; coloured only when the workspace needs a
+ * look, so a healthy sidebar does not compete with an unhealthy one. */
+const workspaceCountClass: Record<WorkspaceSummary["status"], string> = {
+  running: "text-slate-400 dark:text-slate-500",
+  stopped: "text-slate-400 dark:text-slate-500",
+  starting: "text-amber-600 dark:text-amber-400",
+  degraded: "text-orange-600 dark:text-orange-400",
+  failed: "text-red-600 dark:text-red-400",
+};
+
+/** The workspaces a project belongs to. One shared by several shows under
+ * each of them, and once in All projects marked as shared. */
+function homesOf(id: string): WorkspaceSummary[] {
+  return store.workspaces.filter((ws) => ws.members.some((m) => m.project === id));
+}
+
+function toggleWorkspace(ws: WorkspaceSummary) {
+  if (ws.status === "running") {
+    void store.runLifecycle(ws.id, "stop workspace", { type: "stopWorkspace", id: ws.id });
+  } else {
+    void store.runLifecycle(ws.id, "start workspace", { type: "startWorkspace", id: ws.id });
+  }
 }
 
 function loadingLabel(id: string): string {
@@ -413,6 +468,27 @@ const dropIntoClass = "outline-2 -outline-offset-1 outline-slate-400 outline-das
               </SidebarMenuBadge>
             </SidebarMenuButton>
           </SidebarMenuItem>
+          <SidebarMenuItem>
+            <SidebarMenuButton
+              :is-active="isSelected('diagnose')"
+              @click="store.selection = { kind: 'diagnose', project: null }"
+            >
+              <Activity class="h-3.5 w-3.5 shrink-0 text-slate-400" />
+              Diagnose
+              <!-- Colour and number together: a project that failed or came up
+                   partly is the thing a check would be run for. -->
+              <Tooltip
+                v-if="troubled.length"
+                :text="`${troubled.map((p) => p.name).join(', ')} ${troubled.length === 1 ? 'needs' : 'need'} attention`"
+              >
+                <span
+                  class="ml-auto flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-red-100 px-1.5 text-[10px] font-medium text-red-700 tabular-nums select-none dark:bg-red-900/60 dark:text-red-300"
+                >
+                  {{ troubled.length }}
+                </span>
+              </Tooltip>
+            </SidebarMenuButton>
+          </SidebarMenuItem>
         </SidebarMenu>
       </SidebarGroup>
 
@@ -437,49 +513,74 @@ const dropIntoClass = "outline-2 -outline-offset-1 outline-slate-400 outline-das
         <SidebarMenu v-if="!isCollapsed('group:workspaces')">
           <SidebarMenuItem v-for="ws in visibleWorkspaces" :key="ws.id">
             <div v-if="hintIs(`ws:${ws.id}`, 'before')" :class="dropLineClass" />
-            <WorkspaceContextMenu :workspace="ws" @edit="emit('editWorkspace', ws)">
-              <SidebarMenuButton
-                :is-active="isSelected('workspace', ws.id)"
-                :class="hintIs(`ws:${ws.id}`, 'into') ? dropIntoClass : ''"
-                :draggable="canDrag"
-                @dragstart="startRowDrag({ kind: 'workspace', id: ws.id }, $event)"
-                @dragend="endRowDrag"
-                @dragover="overWorkspace(ws, $event)"
-                @dragleave="dropHint = null"
-                @drop.prevent="dropOnWorkspace(ws)"
-                @click="store.selection = { kind: 'workspace', id: ws.id }"
+            <!-- A workspace is a heading over its projects: the fold sits where
+                 the eye starts reading, and the row itself opens the overview. -->
+            <div class="flex items-center">
+              <button
+                class="flex h-6 w-5 shrink-0 items-center justify-center rounded-md text-slate-400 hover:bg-slate-100 hover:text-slate-600 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-300"
+                :aria-expanded="!isCollapsed(`ws:${ws.id}`)"
+                :aria-label="`${isCollapsed(`ws:${ws.id}`) ? 'Show' : 'Hide'} ${ws.name} projects`"
+                @click="toggleCollapsed(`ws:${ws.id}`)"
               >
-                <Boxes class="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                <span class="truncate">{{ ws.name }}</span>
-                <!-- While something is running, the dot would be reporting the
-                     state the project is leaving, not the one it is heading
-                     for. The spinner replaces it rather than joining it: one
-                     glyph per row, and it is the one that is still true. -->
-                <Loader2
-                  v-if="store.hasRunningOp(ws.id) || ws.status === 'starting'"
-                  class="ml-auto mr-5 h-3 w-3 shrink-0 animate-spin text-amber-500"
-                  role="status"
-                  :aria-label="loadingLabel(ws.id)"
-                />
-                <!-- The word, one hover away: colour alone excludes anyone who
-                     cannot tell these hues apart. -->
-                <Tooltip v-else :text="ws.status">
-                  <span
-                    class="ml-auto mr-5 h-2 w-2 shrink-0 rounded-full"
-                    :class="statusDot[ws.status]"
-                  />
-                </Tooltip>
-              </SidebarMenuButton>
-            </WorkspaceContextMenu>
-            <div v-if="hintIs(`ws:${ws.id}`, 'after')" :class="dropLineClass" />
-            <!-- Edit moved into the right-click menu; the one action slot
-                 folds the member list instead. -->
-            <Tooltip :text="isCollapsed(`ws:${ws.id}`) ? 'Show projects' : 'Hide projects'">
-              <SidebarMenuAction @click="toggleCollapsed(`ws:${ws.id}`)">
                 <ChevronRight
                   class="h-3 w-3 transition-transform"
                   :class="isCollapsed(`ws:${ws.id}`) ? '' : 'rotate-90'"
                 />
+              </button>
+              <WorkspaceContextMenu :workspace="ws" @edit="emit('editWorkspace', ws)">
+                <SidebarMenuButton
+                  :is-active="isSelected('workspace', ws.id)"
+                  class="min-w-0 flex-1 pl-1.5 font-semibold text-slate-800 dark:text-slate-200"
+                  :class="hintIs(`ws:${ws.id}`, 'into') ? dropIntoClass : ''"
+                  :draggable="canDrag"
+                  @dragstart="startRowDrag({ kind: 'workspace', id: ws.id }, $event)"
+                  @dragend="endRowDrag"
+                  @dragover="overWorkspace(ws, $event)"
+                  @dragleave="dropHint = null"
+                  @drop.prevent="dropOnWorkspace(ws)"
+                  @click="store.selection = { kind: 'workspace', id: ws.id }"
+                >
+                  <span class="truncate">{{ ws.name }}</span>
+                  <!-- While something is running, the count would be reporting
+                       the state the workspace is leaving, not the one it is
+                       heading for. The spinner replaces it rather than joining
+                       it: one glyph per row, and it is the one that is still true. -->
+                  <Loader2
+                    v-if="store.hasRunningOp(ws.id) || ws.status === 'starting'"
+                    class="mr-5 ml-auto h-3 w-3 shrink-0 animate-spin text-amber-500"
+                    role="status"
+                    :aria-label="loadingLabel(ws.id)"
+                  />
+                  <!-- The word, one hover away: colour alone excludes anyone who
+                       cannot tell these hues apart. -->
+                  <Tooltip
+                    v-else
+                    :text="`${runningCount(ws)} of ${ws.members.length} running · ${ws.status}`"
+                  >
+                    <span
+                      class="mr-5 ml-auto shrink-0 font-mono text-[10px] font-normal tabular-nums"
+                      :class="workspaceCountClass[ws.status]"
+                    >
+                      {{ runningCount(ws) }}/{{ ws.members.length }}
+                    </span>
+                  </Tooltip>
+                </SidebarMenuButton>
+              </WorkspaceContextMenu>
+            </div>
+            <div v-if="hintIs(`ws:${ws.id}`, 'after')" :class="dropLineClass" />
+            <!-- The whole workspace, in dependency order, one hover away. Edit
+                 and the rest stay in the right-click menu. -->
+            <Tooltip
+              v-if="!store.readOnly && !store.hasRunningOp(ws.id)"
+              :text="ws.status === 'running' ? 'Stop workspace' : 'Start workspace'"
+            >
+              <SidebarMenuAction
+                show-on-hover
+                :aria-label="`${ws.status === 'running' ? 'Stop' : 'Start'} ${ws.name}`"
+                @click="toggleWorkspace(ws)"
+              >
+                <CircleStop v-if="ws.status === 'running'" class="h-3 w-3" />
+                <Play v-else class="h-3 w-3" />
               </SidebarMenuAction>
             </Tooltip>
 
@@ -502,21 +603,30 @@ const dropIntoClass = "outline-2 -outline-offset-1 outline-slate-400 outline-das
                     @drop.prevent="dropOnMember(ws, member.project)"
                     @click="store.selection = { kind: 'project', id: member.project }"
                   >
-                    <Loader2
-                      v-if="
-                        store.hasRunningOp(member.project) ||
-                        projectStatus(member.project) === 'starting'
-                      "
-                      class="h-3 w-3 shrink-0 animate-spin text-amber-500"
-                      role="status"
-                      :aria-label="loadingLabel(member.project)"
-                    />
-                    <Tooltip v-else :text="projectStatus(member.project)">
-                      <span
-                        class="h-1.5 w-1.5 shrink-0 rounded-full"
-                        :class="statusDot[projectStatus(member.project)]"
+                    <!-- One fixed slot, so a spinner or moon never nudges the name. -->
+                    <span class="flex w-3 shrink-0 items-center justify-center">
+                      <Loader2
+                        v-if="
+                          store.hasRunningOp(member.project) ||
+                          projectStatus(member.project) === 'starting'
+                        "
+                        class="h-3 w-3 animate-spin text-amber-500"
+                        role="status"
+                        :aria-label="loadingLabel(member.project)"
                       />
-                    </Tooltip>
+                      <Tooltip
+                        v-else-if="isSleeping(member.project)"
+                        text="sleeping · wakes on request"
+                      >
+                        <Moon class="h-2.5 w-2.5 text-sky-500" />
+                      </Tooltip>
+                      <Tooltip v-else :text="projectStatus(member.project)">
+                        <span
+                          class="h-1.5 w-1.5 rounded-full"
+                          :class="statusDot[projectStatus(member.project)]"
+                        />
+                      </Tooltip>
+                    </span>
                     <span class="truncate">{{ projectName(member.project) }}</span>
                     <!-- A toast fired while you were elsewhere is gone; the dot
                          stays until you visit the project it points at. -->
@@ -555,7 +665,7 @@ const dropIntoClass = "outline-2 -outline-offset-1 outline-slate-400 outline-das
               class="h-3 w-3 transition-transform"
               :class="isCollapsed('group:projects') ? '' : 'rotate-90'"
             />
-            Projects
+            All projects
           </button>
         </SidebarGroupLabel>
         <SidebarMenu v-if="!isCollapsed('group:projects')">
@@ -580,18 +690,38 @@ const dropIntoClass = "outline-2 -outline-offset-1 outline-slate-400 outline-das
                 >
                   <span class="ml-1 h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
                 </Tooltip>
-                <Loader2
-                  v-if="store.hasRunningOp(project.id) || project.status === 'starting'"
-                  class="ml-auto h-3 w-3 shrink-0 animate-spin text-amber-500"
-                  role="status"
-                  :aria-label="loadingLabel(project.id)"
-                />
-                <Tooltip v-else :text="project.status">
-                  <span
-                    class="ml-auto h-2 w-2 shrink-0 rounded-full"
-                    :class="statusDot[project.status]"
+                <span class="ml-auto flex shrink-0 items-center gap-2">
+                  <!-- Shared by several workspaces: it shows under each, and
+                       this is the one place that says so. -->
+                  <Tooltip
+                    v-if="homesOf(project.id).length > 1"
+                    :text="`In ${homesOf(project.id)
+                      .map((ws) => ws.name)
+                      .join(' and ')}`"
+                  >
+                    <span
+                      class="flex items-center gap-0.5 font-mono text-[10px] text-slate-400 tabular-nums"
+                      :aria-label="`In ${homesOf(project.id).length} workspaces`"
+                    >
+                      <Boxes class="h-3 w-3" />{{ homesOf(project.id).length }}
+                    </span>
+                  </Tooltip>
+                  <Loader2
+                    v-if="store.hasRunningOp(project.id) || project.status === 'starting'"
+                    class="h-3 w-3 shrink-0 animate-spin text-amber-500"
+                    role="status"
+                    :aria-label="loadingLabel(project.id)"
                   />
-                </Tooltip>
+                  <Tooltip v-else-if="isSleeping(project.id)" text="sleeping · wakes on request">
+                    <Moon class="h-3 w-3 shrink-0 text-sky-500" />
+                  </Tooltip>
+                  <Tooltip v-else :text="project.hostApp?.phase ?? project.status">
+                    <span
+                      class="h-2 w-2 shrink-0 rounded-full"
+                      :class="statusDot[project.status]"
+                    />
+                  </Tooltip>
+                </span>
               </SidebarMenuButton>
             </ProjectContextMenu>
             <div v-if="hintIs(`p:${project.id}`, 'after')" :class="dropLineClass" />

@@ -63,6 +63,28 @@ describe("buildPalette", () => {
     expect(titles(running)).not.toContain("Start storefront");
   });
 
+  it("keeps host app readiness separate from an unrelated running command", () => {
+    const waypoint = project({
+      name: "waypoint",
+      status: "stopped",
+      composeProjectName: null,
+      isSail: false,
+      framework: "laravelRust",
+      runningCommands: ["Preview Waypoint"],
+      commands: [
+        { name: "Preview Waypoint", command: "laranative dev --no-open" },
+      ] as ProjectSummary["commands"],
+    });
+    const items = buildPalette([waypoint], []);
+    expect(items.find((item) => item.title === "waypoint")?.hint).toBe("stopped");
+    expect(titles(items)).toContain("Preview Waypoint — waypoint");
+    expect(titles(items)).toContain("Start waypoint");
+    expect(titles(items)).not.toContain("Stop waypoint");
+
+    const withCompose = buildPalette([{ ...waypoint, composeProjectName: "waypoint" }], []);
+    expect(titles(withCompose)).toContain("Start waypoint");
+  });
+
   it("offers Browser only when the project has an address", () => {
     expect(titles(buildPalette([project()], []))).not.toContain("Browser — storefront");
     const withUrl = buildPalette([project({ appUrl: "http://localhost:8080" })], []);

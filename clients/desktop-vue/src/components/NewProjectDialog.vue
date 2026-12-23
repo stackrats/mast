@@ -23,6 +23,9 @@ const mode = ref<"create" | "clone">("create");
 const name = ref("");
 const parent = ref("");
 const php = ref("85");
+const framework = ref<"laravelPhp" | "laravelRust" | "laravelGo">("laravelPhp");
+const sail = computed(() => mode.value === "create" && framework.value === "laravelPhp");
+const provision = ref(true);
 const selected = ref<Set<string>>(new Set(["mysql", "redis", "mailpit"]));
 const gitUrl = ref("");
 /** True once the user edits the name by hand; the URL stops driving it. */
@@ -108,7 +111,15 @@ function toggle(service: string) {
 /// shows up in the logs panel, like every other long-running verb.
 function submit() {
   const projectName = name.value.trim();
-  if (mode.value === "create") {
+  if (mode.value === "create" && framework.value !== "laravelPhp") {
+    void store.runLifecycle(createKey(projectName), "Create " + projectName, {
+      type: "createHostProject",
+      framework: framework.value,
+      parent: parent.value.trim(),
+      name: projectName,
+      provision: provision.value,
+    });
+  } else if (mode.value === "create") {
     void store.runLifecycle(createKey(projectName), `create ${projectName}`, {
       type: "createProject",
       parent: parent.value.trim(),
@@ -143,10 +154,33 @@ function submit() {
         </Chip>
       </div>
 
-      <p v-if="mode === 'create'" class="text-xs text-slate-500 dark:text-slate-400">
+      <div v-if="mode === 'create'" class="flex flex-wrap items-center gap-1.5">
+        <Chip :active="framework === 'laravelPhp'" @click="framework = 'laravelPhp'"
+          >PHP · Sail</Chip
+        >
+        <Chip :active="framework === 'laravelRust'" @click="framework = 'laravelRust'"
+          >Laravel Rust</Chip
+        >
+        <Chip :active="framework === 'laravelGo'" @click="framework = 'laravelGo'">Laravel Go</Chip>
+      </div>
+      <p v-if="sail" class="text-xs text-slate-500 dark:text-slate-400">
         Runs the documented Sail install — composer create-project, then artisan sail:install — in
         the official composer container, and imports the result. No local PHP needed.
       </p>
+      <div
+        v-else-if="mode === 'create'"
+        class="space-y-2 text-xs text-slate-500 dark:text-slate-400"
+      >
+        <p>
+          Downloads the official 0.x starter, generates the app key and installs dependencies.
+          Requires Git, Node and {{ framework === "laravelGo" ? "Go" : "Rust with Cargo" }} on this
+          machine.
+        </p>
+        <label class="flex items-center gap-2"
+          ><input type="checkbox" v-model="provision" /> Start PostgreSQL and Redis in Docker and
+          run migrations</label
+        >
+      </div>
       <p v-else class="text-xs text-slate-500 dark:text-slate-400">
         Clones the repository and bootstraps whatever a fresh clone is missing — containerized
         composer install, <span class="font-mono">.env</span> from
@@ -162,7 +196,7 @@ function submit() {
       <!-- Create mode pairs the name with a narrow PHP picker; clone mode
            has no second column, so the name goes full width like every
            other field — a half-width input beside nothing reads as broken. -->
-      <div :class="mode === 'create' ? 'grid grid-cols-[1fr_7rem] gap-2' : ''">
+      <div :class="sail ? 'grid grid-cols-[1fr_7rem] gap-2' : ''">
         <label class="block text-xs text-slate-600 dark:text-slate-300">
           Project name
           <Input v-model="name" placeholder="my-app" class="mt-1" @input="namedManually = true" />
@@ -170,7 +204,7 @@ function submit() {
             lowercase letters, digits, - and _ only
           </span>
         </label>
-        <label v-if="mode === 'create'" class="text-xs text-slate-600 dark:text-slate-300">
+        <label v-if="sail" class="text-xs text-slate-600 dark:text-slate-300">
           PHP
           <Select
             v-model="php"
@@ -203,7 +237,7 @@ function submit() {
         </span>
       </div>
 
-      <div v-if="mode === 'create'" class="text-xs text-slate-600 dark:text-slate-300">
+      <div v-if="sail" class="text-xs text-slate-600 dark:text-slate-300">
         Services
         <div class="mt-1 flex flex-wrap gap-1.5">
           <Chip

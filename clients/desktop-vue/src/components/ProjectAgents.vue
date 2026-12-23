@@ -347,6 +347,18 @@ function prune() {
             </p>
           </div>
           <div class="flex shrink-0 items-center gap-1">
+            <Button
+              v-if="
+                project.hostApp &&
+                !worktree.missing &&
+                !store.projects.some((p) => p.path === worktree.path)
+              "
+              variant="outline"
+              size="sm"
+              :disabled="store.readOnly"
+              @click="store.run({ type: 'importProject', path: worktree.path })"
+              >Import as app</Button
+            >
             <Tooltip v-if="!worktree.missing" text="Show in the file manager">
               <Button
                 variant="ghost"

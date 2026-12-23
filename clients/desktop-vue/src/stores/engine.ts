@@ -38,6 +38,7 @@ import {
   saveSidebarOpen,
 } from "../lib/prefs";
 import { applyPatchEvent, sortProjects } from "../lib/projects";
+import { memberOf } from "../lib/memberOutput";
 import { pushBounded } from "../lib/ring";
 import {
   applyZoom,
@@ -89,6 +90,10 @@ export interface OperationView {
    * user actually has while watching it. */
   startedAt: number;
   lines: { line: string; stderr: boolean }[];
+  /** A workspace run's lines again, split by member and without the
+   * `[name] ` prefix. One chatty member would push a quiet one's failure out
+   * of `lines`; each keeps its own ring here. */
+  members?: Record<string, { line: string; stderr: boolean }[]>;
   /** Output lines ever received, not the number still held. `lines` is a
    * bounded ring, so its length plateaus once a chatty command fills it —
    * which would read to the readiness watcher as the command falling
@@ -113,11 +118,21 @@ export interface LogView {
   service: string;
   handle: number | null;
   lines: LogLine[];
+  /** Lines ever received. `lines` is a bounded ring, so its length stops
+   * moving once full; this keeps counting, which is what following the tail
+   * and numbering lines need. */
+  received: number;
 }
+
+/** The logs panel's tabs. `logs` follows one service's output; `applog` reads
+ * the selected project's laravel.log. */
+export type LogsTab = "logs" | "applog" | "output" | "history" | "captures" | "resources";
 
 export type Selection =
   | { kind: "home" }
   | { kind: "agents" }
+  /** `project` narrows the checks to one project; null runs them all. */
+  | { kind: "diagnose"; project: ProjectId | null }
   | { kind: "project"; id: ProjectId }
   | { kind: "workspace"; id: string };
 
@@ -258,7 +273,10 @@ export const useEngineStore = defineStore("engine", {
     /** Whether the usage subscription is open. Tracked so the visibility
      * handler is idempotent — it fires on every focus change. */
     usageConnected: false,
-    logsTab: "output" as "output" | "history" | "captures" | "resources",
+    logsTab: "output" as LogsTab,
+    /** The workspace member whose lines the Output tab is narrowed to, by
+     * the name its lines are prefixed with; null shows everything. */
+    outputMember: null as string | null,
     logsOpen: loadLogsOpen(),
     /** Whether the sidebar is docked open. Persisted: a shut sidebar is a
      * standing choice. */
@@ -412,6 +430,12 @@ export const useEngineStore = defineStore("engine", {
         (selection.kind === "workspace" && !this.workspaces.some((w) => w.id === selection.id))
       ) {
         this.selection = { kind: "home" };
+      } else if (
+        selection.kind === "diagnose" &&
+        selection.project &&
+        !this.projects.some((p) => p.id === selection.project)
+      ) {
+        this.selection = { kind: "diagnose", project: null };
       }
     },
 
@@ -613,6 +637,24 @@ export const useEngineStore = defineStore("engine", {
       this.logsTab = "resources";
     },
 
+    /** Open the App log tab on the selected project's laravel.log. */
+    showAppLog() {
+      this.setLogsOpen(true);
+      this.logsTab = "applog";
+    },
+
+    /** Open the Output tab, where running operations stream. */
+    showOutput() {
+      this.setLogsOpen(true);
+      this.logsTab = "output";
+    },
+
+    /** The Output tab, narrowed to one workspace member's lines. */
+    showMemberOutput(member: string) {
+      this.outputMember = member;
+      this.showOutput();
+    },
+
     /** Open the Captures tab — the path out of "my container vanished". */
     showCaptures() {
       this.setLogsOpen(true);
@@ -647,11 +689,16 @@ export const useEngineStore = defineStore("engine", {
       // the user is looking for, and its own last entry otherwise.
       const target = failed[failed.length - 1] ?? candidates[candidates.length - 1];
       if (!target) return;
-      // The one place Mast opens the panel itself, because the user just
-      // asked to be shown something that lives in it.
+      this.focusHistoryEntry(target.id);
+    },
+
+    /** Open the history tab at one entry, expanded. One of the few places
+     * Mast opens the panel itself, because the user just asked to be shown
+     * something that lives in it. */
+    focusHistoryEntry(id: number) {
       this.setLogsOpen(true);
       this.logsTab = "history";
-      this.historyFocus = target.id;
+      this.historyFocus = id;
     },
 
     /** Dispatch a non-lifecycle action and resolve on its terminal event. */
@@ -756,6 +803,9 @@ export const useEngineStore = defineStore("engine", {
         terminal: null,
         error: null,
         fixes: [],
+        ...(action.type === "startWorkspace" || action.type === "stopWorkspace"
+          ? { members: {} }
+          : {}),
       };
       // The panel is the user's to open. It used to force itself open on every
       // operation, which stole vertical space mid-task and undid a deliberate
@@ -778,6 +828,18 @@ export const useEngineStore = defineStore("engine", {
                 OP_LINE_CAP,
               );
               op.received += 1;
+              if (op.members) {
+                const part = memberOf(event.kind.line);
+                if (part) {
+                  // Through the store's proxy, so the first line is seen too.
+                  op.members[part.member] ??= [];
+                  pushBounded(
+                    op.members[part.member]!,
+                    { line: part.rest, stderr: event.kind.stderr },
+                    OP_LINE_CAP,
+                  );
+                }
+              }
               this.pushActivity(event.kind.line, event.kind.stderr);
               break;
             case "completed":
@@ -1087,10 +1149,14 @@ export const useEngineStore = defineStore("engine", {
       }
     },
 
+    /** Follow one service's output in the logs panel. Opens the panel on its
+     * logs tab: the user just asked to see this. */
     async openLogs(project: ProjectId, service: string): Promise<void> {
+      this.setLogsOpen(true);
+      this.logsTab = "logs";
       const previous = this.logs;
       const token = ++nextToken;
-      this.logs = { token, project, service, handle: null, lines: [] };
+      this.logs = { token, project, service, handle: null, lines: [], received: 0 };
       const current = (): LogView | null =>
         this.logs && this.logs.token === token ? this.logs : null;
       if (previous?.handle != null) {
@@ -1104,7 +1170,9 @@ export const useEngineStore = defineStore("engine", {
       try {
         const handle = await streamServiceLogs(project, service, 100, (line) => {
           const view = current();
-          if (view) pushBounded(view.lines, line, LOG_LINE_CAP);
+          if (!view) return;
+          pushBounded(view.lines, line, LOG_LINE_CAP);
+          view.received += 1;
         });
         const view = current();
         if (view) view.handle = handle;

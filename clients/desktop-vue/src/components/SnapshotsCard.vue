@@ -11,7 +11,8 @@ import Input from "./ui/Input.vue";
 import Modal from "./ui/Modal.vue";
 import Tooltip from "./ui/Tooltip.vue";
 
-const { workspace } = defineProps<{ workspace: string }>();
+/** `bare` drops the card: inside an inspector the column is the container. */
+const { workspace, bare = false } = defineProps<{ workspace: string; bare?: boolean }>();
 const store = useEngineStore();
 
 const snapshots = ref<WorkspaceSnapshot[]>([]);
@@ -58,7 +59,11 @@ function when(unix: number): string {
 
 <template>
   <div
-    class="rounded-md border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900"
+    :class="
+      bare
+        ? ''
+        : 'rounded-md border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900'
+    "
   >
     <p class="flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-300">
       <Camera class="h-3.5 w-3.5 text-slate-400" /> Snapshots
@@ -76,7 +81,12 @@ function when(unix: number): string {
       <li
         v-for="snap in snapshots"
         :key="snap.id"
-        class="flex items-center justify-between rounded border border-slate-100 px-2 py-1 text-xs dark:border-slate-800"
+        class="flex items-center justify-between rounded px-2 py-1 text-xs"
+        :class="
+          bare
+            ? '-mx-2 hover:bg-slate-100 dark:hover:bg-slate-800/60'
+            : 'border border-slate-100 dark:border-slate-800'
+        "
       >
         <span class="min-w-0 truncate text-slate-700 dark:text-slate-300">
           {{ snap.name }}

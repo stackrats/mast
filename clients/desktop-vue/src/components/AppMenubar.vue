@@ -239,7 +239,7 @@ async function closeToTray() {
             :class="itemClass"
             @click="select(() => emit('openDiagnostics'))"
           >
-            Diagnostics…
+            Diagnose
           </button>
           <div :class="separatorClass" />
           <button
