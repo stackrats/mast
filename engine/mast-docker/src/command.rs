@@ -50,6 +50,10 @@ pub enum CommandError {
 /// Probed on every spawn (a few stats, dwarfed by the spawn itself): install
 /// Docker while Mast runs and the connect retry loop finds it, no restart.
 fn effective_argv0(argv0: &str) -> String {
+    #[cfg(windows)]
+    if let Some(script) = batch_script_in_path(argv0) {
+        return script;
+    }
     if argv0 != "docker" || found_in_path(argv0) {
         return argv0.to_string();
     }
@@ -58,6 +62,23 @@ fn effective_argv0(argv0: &str) -> String {
         .find(|p| p.is_file())
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| argv0.to_string())
+}
+
+/// The batch script a bare name stands for on Windows. npm, pnpm, yarn and
+/// composer are installed there as `npm.cmd` or `composer.bat`, which a
+/// terminal finds through `PATHEXT`; spawning a process by name tries `.exe`
+/// alone and reports the tool as missing. Only the extension is added, so the
+/// script is still looked up in the `PATH` the child is given.
+#[cfg(windows)]
+fn batch_script_in_path(binary: &str) -> Option<String> {
+    if binary.contains(['/', '\\', '.']) || found_in_path(binary) {
+        return None;
+    }
+    let paths = std::env::var_os("PATH")?;
+    ["cmd", "bat"].iter().map(|ext| format!("{binary}.{ext}")).find(|script| {
+        std::env::split_paths(&paths)
+            .any(|dir| !dir.as_os_str().is_empty() && dir.join(script).is_file())
+    })
 }
 
 fn found_in_path(binary: &str) -> bool {
@@ -765,6 +786,37 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// npm is a batch script on Windows, so spawning it by name finds nothing
+    /// unless the script's extension is added. Skipped where Node.js is not
+    /// installed; CI's Windows runner has it.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_bare_name_runs_the_batch_script_it_stands_for() {
+        let Some(script) = batch_script_in_path("npm") else { return };
+        assert_eq!(script, "npm.cmd");
+        let argv = ["npm", "--version"].map(String::from);
+        let out = run_command(&argv, None, &[], Duration::from_secs(60), 64 * 1024).await.unwrap();
+        assert!(out.success(), "{out:?}");
+        assert!(out.stdout.trim().starts_with(|c: char| c.is_ascii_digit()), "{out:?}");
+        // Setup, Vite and saved commands stream instead.
+        let (tx, mut rx) = mpsc::channel(64);
+        let outcome = run_streaming(
+            &argv,
+            None,
+            &[],
+            tx,
+            CancellationToken::new(),
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+        )
+        .await;
+        assert!(matches!(outcome, Ok(CommandOutcome::Exited(0))), "{outcome:?}");
+        assert_eq!(rx.recv().await.map(|l| l.line), Some(out.stdout.trim().to_string()));
+        // An .exe is left to the ordinary lookup, and so is a missing tool.
+        assert_eq!(batch_script_in_path("git"), None);
+        assert_eq!(batch_script_in_path("mast-no-such-tool"), None);
     }
 
     #[cfg(windows)]
