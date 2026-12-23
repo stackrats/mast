@@ -3,7 +3,9 @@
 //! Sail ships `APP_URL=http://localhost` and forwards the app container on
 //! `APP_PORT`, so the two have to be read together: a non-default `APP_PORT`
 //! is where the app actually answers, even though `APP_URL` never mentions
-//! it. Anything that is not plain http(s) resolves to `None` — the URL ends
+//! it. That holds for `http` only: `APP_PORT` publishes the container's
+//! port 80, so an `https` address belongs to a proxy in front of the app and
+//! is already complete. Anything that is not plain http(s) resolves to `None` — the URL ends
 //! up at `xdg-open`, which would happily hand other schemes to a handler.
 
 use std::collections::HashMap;
@@ -45,10 +47,12 @@ fn normalize(raw: &str, port: Option<u16>) -> Option<String> {
         return None;
     }
     // An explicit port in APP_URL wins; otherwise APP_PORT fills it in, but
-    // only when it isn't the scheme's default (which needs no port at all).
-    let default_port = if scheme == "https" { 443 } else { 80 };
+    // only for http, which is what answers there, and only when it isn't the
+    // default (which needs no port at all).
     let authority = match port {
-        Some(p) if !authority.contains(':') && p != default_port => format!("{authority}:{p}"),
+        Some(p) if scheme == "http" && !authority.contains(':') && p != 80 => {
+            format!("{authority}:{p}")
+        }
         _ => authority.to_string(),
     };
     Some(match path {
@@ -144,6 +148,25 @@ mod tests {
         assert_eq!(
             app_url(&env(&[("APP_URL", "http://localhost:3000"), ("APP_PORT", "8080")])),
             Some("http://localhost:3000".into())
+        );
+    }
+
+    #[test]
+    fn an_https_address_never_takes_the_plain_http_port() {
+        // APP_PORT publishes the container's port 80. The https address is a
+        // proxy's, Mast's own included, and answers on 443.
+        assert_eq!(
+            app_url(&env(&[("APP_URL", "https://app.test"), ("APP_PORT", "8085")])),
+            Some("https://app.test".into())
+        );
+        assert_eq!(
+            app_url(&env(&[("APP_URL", "https://app.test/admin"), ("APP_PORT", "8085")])),
+            Some("https://app.test/admin".into())
+        );
+        // One that names its port is still taken at its word.
+        assert_eq!(
+            app_url(&env(&[("APP_URL", "https://app.test:8443"), ("APP_PORT", "8085")])),
+            Some("https://app.test:8443".into())
         );
     }
 
