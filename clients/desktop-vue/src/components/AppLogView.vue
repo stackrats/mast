@@ -65,6 +65,12 @@ function levelBadge(level: string): string {
   return "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300";
 }
 
+/** "ERROR" in the file, "Error" on screen: the colour already says how loud
+ * it is. */
+function levelLabel(level: string): string {
+  return level.charAt(0) + level.slice(1).toLowerCase();
+}
+
 function toggle(i: number) {
   const next = new Set(expanded.value);
   if (!next.delete(i)) next.add(i);
@@ -156,7 +162,7 @@ async function clear() {
               class="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold"
               :class="levelBadge(entry.level)"
             >
-              {{ entry.level }}
+              {{ levelLabel(entry.level) }}
             </span>
             <span class="shrink-0 font-mono text-[11px] text-slate-400">
               {{ entry.timestamp }}

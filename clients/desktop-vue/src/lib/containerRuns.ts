@@ -7,7 +7,12 @@ import type { ContainerRun, ContainerRunOwner } from "../bindings";
 import { formatElapsed } from "./elapsed";
 import { formatBytes } from "./usage";
 
-/** Who started it, short enough for a chip. */
+/** One run's identity: a PID alone can be handed to another process. */
+export function runKey(run: ContainerRun): string {
+  return `${run.pid}:${run.startTicks}`;
+}
+
+/** Who started it, short enough for a row. */
 export function ownerLabel(owner: ContainerRunOwner): string {
   switch (owner.type) {
     case "mast":
@@ -21,7 +26,7 @@ export function ownerLabel(owner: ContainerRunOwner): string {
   }
 }
 
-/** Who started it and what that means, for the chip's menu. */
+/** Who started it and what that means, for the side panel. */
 export function ownerSentence(owner: ContainerRunOwner): string {
   switch (owner.type) {
     case "mast":
@@ -56,7 +61,7 @@ export function runAge(run: ContainerRun, nowMs: number): string {
   return formatElapsed(nowMs - run.startedAtUnix * 1000);
 }
 
-/** One line of facts for a chip's tooltip and menu. */
+/** One line of facts about it. */
 export function runFacts(run: ContainerRun, nowMs: number): string {
   const processes = run.processCount === 1 ? "1 process" : `${run.processCount} processes`;
   return `${processes} · ${formatBytes(run.memoryBytes)} · up ${runAge(run, nowMs)}`;

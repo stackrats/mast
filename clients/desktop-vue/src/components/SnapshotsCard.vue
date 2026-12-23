@@ -3,6 +3,7 @@ import { ref, watch } from "vue";
 import { Camera, Check, FileSearch, Trash2, TriangleAlert } from "lucide-vue-next";
 
 import type { SnapshotReport, WorkspaceSnapshot } from "../bindings";
+import { panelTitleClass } from "../lib/surface";
 import { listSnapshots, snapshotReport } from "../lib/transport";
 import { useEngineStore } from "../stores/engine";
 import Button from "./ui/Button.vue";
@@ -65,7 +66,7 @@ function when(unix: number): string {
         : 'rounded-md border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900'
     "
   >
-    <p class="flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-300">
+    <p :class="panelTitleClass">
       <Camera class="h-3.5 w-3.5 text-slate-400" /> Snapshots
       <Hint
         text="A snapshot remembers where every member project was: its git branch and commit, whether it had uncommitted changes, and checksums of its compose files and .env. Later, the compare button shows exactly what has drifted since — which branches moved, which configs changed. It never modifies your files."

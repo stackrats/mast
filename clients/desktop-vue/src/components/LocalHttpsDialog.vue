@@ -17,6 +17,7 @@ import {
   suggestCommandDomain,
 } from "../lib/localDomains";
 import { iconButtonClass } from "../lib/menu";
+import { panelTitleClass } from "../lib/surface";
 import { proxyCa } from "../lib/transport";
 import { commandDomainKey, domainKey, useEngineStore } from "../stores/engine";
 import Button from "./ui/Button.vue";
@@ -182,8 +183,6 @@ async function copyManual(kind: "path" | "pem" | "hosts") {
 
 const rowClass = "space-y-1.5 rounded-md border border-slate-200 p-2.5 dark:border-slate-700";
 const focusClass = "border-sky-400 dark:border-sky-500";
-const sectionClass =
-  "text-[11px] font-medium tracking-wide text-slate-500 uppercase dark:text-slate-400";
 </script>
 
 <template>
@@ -199,7 +198,7 @@ const sectionClass =
         work in dev, and each address stays stable however the ports move.
       </p>
 
-      <p :class="sectionClass">App</p>
+      <p :class="panelTitleClass">App</p>
       <div :class="rowClass">
         <div class="flex flex-wrap items-center gap-2">
           <Input
@@ -240,7 +239,7 @@ const sectionClass =
       </div>
 
       <template v-if="commands.length > 0 || orphans.length > 0">
-        <p :class="sectionClass">Commands</p>
+        <p :class="panelTitleClass">Commands</p>
         <div
           v-for="cmd in hostCommands"
           :key="cmd.name"

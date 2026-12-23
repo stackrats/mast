@@ -217,9 +217,6 @@ const selectedWorkspace = computed(() => {
   return store.workspaces.find((w) => w.id === id) ?? null;
 });
 
-/** Whether the pane shows a workbench, which manages its own scrolling. */
-const workbench = computed(() => selectedProject.value != null || selectedWorkspace.value != null);
-
 function newWorkspace() {
   editingWorkspace.value = null;
   workspaceDialogOpen.value = true;
@@ -257,17 +254,14 @@ function editWorkspace(ws: WorkspaceSummary) {
         <!-- The logs panel sits under the content pane, not the sidebar: it
              is about what is on screen, and the sidebar keeps its height. -->
         <div class="flex min-w-0 flex-1 flex-col">
-          <!-- A project or workspace is a workbench — outline, inspector, each
-               scrolling on its own — so it takes the whole pane. The other
-               panes are pages and scroll as one. -->
+          <!-- Every page fills the pane: its header across the top, and what is
+               under the header scrolls on its own. -->
           <main
-            class="relative flex min-h-0 flex-1 flex-col bg-slate-50/40 dark:bg-slate-950"
-            :class="workbench ? 'overflow-hidden' : 'overflow-y-auto p-3 sm:p-5'"
+            class="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-slate-50/40 dark:bg-slate-950"
           >
             <p
               v-if="store.error"
-              class="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-800 dark:border-red-900 dark:bg-red-950/50 dark:text-red-200"
-              :class="workbench ? 'mx-4 mt-3' : 'mb-4'"
+              class="mx-5 mt-3 rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-800 dark:border-red-900 dark:bg-red-950/50 dark:text-red-200"
             >
               {{ store.error }}
             </p>

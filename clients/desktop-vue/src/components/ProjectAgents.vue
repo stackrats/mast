@@ -5,15 +5,7 @@
 // their own containers. The Agents page shows one of these per project; the
 // project's card shows its own, without the container list it already has.
 import { computed, onScopeDispose, ref } from "vue";
-import {
-  CircleStop,
-  Container,
-  FolderOpen,
-  FolderX,
-  GitBranch,
-  Loader2,
-  Trash2,
-} from "lucide-vue-next";
+import { Container, FolderOpen, FolderX, GitBranch, Loader2, Trash2 } from "lucide-vue-next";
 
 import type { ContainerRun, HostRun, ProjectSummary, Worktree } from "../bindings";
 import {
@@ -34,17 +26,19 @@ import {
   worktreeFacts,
 } from "../lib/agents";
 import { ownerLabel, runFacts } from "../lib/containerRuns";
+import { groupLabelClass } from "../lib/surface";
 import { containerRunKey, hostRunKey, useEngineStore, worktreeKey } from "../stores/engine";
 import RemoveWorktreeDialog from "./RemoveWorktreeDialog.vue";
 import Badge from "./ui/Badge.vue";
 import Button from "./ui/Button.vue";
 import Hint from "./ui/Hint.vue";
+import RunControls from "./ui/RunControls.vue";
 import Tooltip from "./ui/Tooltip.vue";
 
 const { project, containerRuns = true } = defineProps<{
   project: ProjectSummary;
   /** List the app container's foreign process trees — off on the card,
-   * which shows them in its own "In the app container" row. */
+   * which has its own "In the app container" section. */
   containerRuns?: boolean;
 }>();
 const store = useEngineStore();
@@ -69,7 +63,6 @@ const removeOpen = computed({
   },
 });
 
-const sectionLabel = "text-[11px] font-medium tracking-wide text-slate-400";
 const rowClass =
   "flex items-start justify-between gap-3 rounded-md px-2 py-1.5 hover:bg-slate-50 dark:hover:bg-slate-800/40";
 
@@ -125,7 +118,7 @@ function prune() {
   <div>
     <!-- Sessions, each with what it has running. -->
     <div v-if="sessions.length" class="mt-3 first:mt-0">
-      <p :class="sectionLabel">Working now</p>
+      <p :class="groupLabelClass">Working now</p>
       <div v-for="session in sessions" :key="`${session.pid}:${session.startTicks}`" class="mt-1">
         <div :class="rowClass">
           <div class="flex min-w-0 items-center gap-2">
@@ -163,19 +156,14 @@ function prune() {
                 {{ run.commandLine }}
               </p>
             </div>
-            <Tooltip :text="hostOwnerSentence(run)">
-              <Button
-                variant="outline"
-                size="sm"
-                class="shrink-0"
-                :disabled="store.readOnly || hostBusy(run)"
-                @click="stopHost(run)"
-              >
-                <Loader2 v-if="hostBusy(run)" class="h-3.5 w-3.5 animate-spin" />
-                <CircleStop v-else class="h-3.5 w-3.5" />
-                Stop
-              </Button>
-            </Tooltip>
+            <RunControls
+              :name="run.title"
+              stop
+              :stop-text="`Stop ${run.title}. ${hostOwnerSentence(run)}`"
+              :pending="hostBusy(run)"
+              :disabled="store.readOnly"
+              @stop="stopHost(run)"
+            />
           </div>
         </div>
       </div>
@@ -184,7 +172,7 @@ function prune() {
     <!-- On this machine, with no listed session above it. -->
     <div v-if="unattached.length" class="mt-3 first:mt-0">
       <div class="flex items-center gap-1.5">
-        <p :class="sectionLabel">Running on this machine</p>
+        <p :class="groupLabelClass">Running on this machine</p>
         <Hint
           text="Dev servers, workers, sail and docker clients, and headless browsers working in this project's checkout or worktrees. Orphaned means whatever started it has exited — usually an agent session that finished — and it keeps running, holding memory and ports, until it is stopped."
         />
@@ -221,25 +209,20 @@ function prune() {
             </p>
           </div>
         </div>
-        <Tooltip :text="hostOwnerSentence(run)">
-          <Button
-            variant="outline"
-            size="sm"
-            class="shrink-0"
-            :disabled="store.readOnly || hostBusy(run)"
-            @click="stopHost(run)"
-          >
-            <Loader2 v-if="hostBusy(run)" class="h-3.5 w-3.5 animate-spin" />
-            <CircleStop v-else class="h-3.5 w-3.5" />
-            Stop
-          </Button>
-        </Tooltip>
+        <RunControls
+          :name="run.title"
+          stop
+          :stop-text="`Stop ${run.title}. ${hostOwnerSentence(run)}`"
+          :pending="hostBusy(run)"
+          :disabled="store.readOnly"
+          @stop="stopHost(run)"
+        />
       </div>
     </div>
 
     <!-- In the app container, not started by Mast (ADR-0011). -->
     <div v-if="foreign.length" class="mt-3 first:mt-0">
-      <p :class="sectionLabel">In the app container, not started by Mast</p>
+      <p :class="groupLabelClass">In the app container, not started by Mast</p>
       <div v-for="run in foreign" :key="`${run.pid}:${run.startTicks}`" :class="[rowClass, 'mt-1']">
         <div class="flex min-w-0 items-start gap-2">
           <span
@@ -257,24 +240,20 @@ function prune() {
             <p class="mt-0.5 text-[11px] text-slate-400">{{ runFacts(run, now) }}</p>
           </div>
         </div>
-        <Button
-          variant="outline"
-          size="sm"
-          class="shrink-0"
-          :disabled="store.readOnly || containerBusy(run)"
-          @click="store.stopContainerRun(project.id, run.pid, run.startTicks)"
-        >
-          <Loader2 v-if="containerBusy(run)" class="h-3.5 w-3.5 animate-spin" />
-          <CircleStop v-else class="h-3.5 w-3.5" />
-          Stop
-        </Button>
+        <RunControls
+          :name="run.title"
+          stop
+          :pending="containerBusy(run)"
+          :disabled="store.readOnly"
+          @stop="store.stopContainerRun(project.id, run.pid, run.startTicks)"
+        />
       </div>
     </div>
 
     <!-- Worktrees. -->
     <div v-if="worktrees.length" class="mt-3 first:mt-0">
       <div class="flex items-center gap-1.5">
-        <p :class="sectionLabel">Worktrees</p>
+        <p :class="groupLabelClass">Worktrees</p>
         <Hint
           text="Git worktrees of this project's repository — where agents work on several things at once. Each can start its own containers, which usually want the same ports as the project's. Removing one stops what works in it and removes its containers first; its branch is kept."
         />
@@ -368,28 +347,27 @@ function prune() {
                 <FolderOpen class="h-3.5 w-3.5" />
               </Button>
             </Tooltip>
-            <Button
-              v-if="worktree.missing"
-              variant="outline"
-              size="sm"
-              :disabled="store.readOnly || worktree.locked || worktreeBusy(worktree)"
-              @click="forget(worktree)"
+            <Tooltip
+              :text="
+                worktree.locked
+                  ? 'Locked with git worktree lock, so git refuses to remove it'
+                  : worktree.missing
+                    ? 'Forget it: its directory is already gone'
+                    : 'Remove this worktree…'
+              "
             >
-              <Loader2 v-if="worktreeBusy(worktree)" class="h-3.5 w-3.5 animate-spin" />
-              <FolderX v-else class="h-3.5 w-3.5" />
-              Forget
-            </Button>
-            <Button
-              v-else
-              variant="outline"
-              size="sm"
-              :disabled="store.readOnly || worktree.locked || worktreeBusy(worktree)"
-              @click="removing = worktree"
-            >
-              <Loader2 v-if="worktreeBusy(worktree)" class="h-3.5 w-3.5 animate-spin" />
-              <Trash2 v-else class="h-3.5 w-3.5" />
-              Remove…
-            </Button>
+              <Button
+                variant="ghost"
+                size="icon"
+                :aria-label="worktree.missing ? 'Forget worktree' : 'Remove worktree'"
+                :disabled="store.readOnly || worktree.locked || worktreeBusy(worktree)"
+                @click="worktree.missing ? forget(worktree) : (removing = worktree)"
+              >
+                <Loader2 v-if="worktreeBusy(worktree)" class="h-3.5 w-3.5 animate-spin" />
+                <FolderX v-else-if="worktree.missing" class="h-3.5 w-3.5" />
+                <Trash2 v-else class="h-3.5 w-3.5" />
+              </Button>
+            </Tooltip>
           </div>
         </div>
         <div
@@ -403,23 +381,25 @@ function prune() {
             <span class="truncate">Its own containers — {{ stackSummary(worktree) }}</span>
           </p>
           <div class="flex shrink-0 gap-1">
-            <Button
+            <RunControls
               v-if="worktree.containers.some((c) => c.running)"
-              variant="ghost"
-              size="sm"
+              :name="`${worktree.name}'s containers`"
+              stop
+              size="iconSm"
               :disabled="store.readOnly || worktreeBusy(worktree)"
-              @click="worktreeAction(worktree, 'stopWorktreeContainers')"
-            >
-              <CircleStop class="h-3.5 w-3.5" /> Stop
-            </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              :disabled="store.readOnly || worktreeBusy(worktree)"
-              @click="worktreeAction(worktree, 'removeWorktreeContainers')"
-            >
-              <Trash2 class="h-3.5 w-3.5" /> Remove
-            </Button>
+              @stop="worktreeAction(worktree, 'stopWorktreeContainers')"
+            />
+            <Tooltip text="Remove its containers; the worktree stays">
+              <Button
+                variant="ghost"
+                size="iconSm"
+                :aria-label="`Remove ${worktree.name}'s containers`"
+                :disabled="store.readOnly || worktreeBusy(worktree)"
+                @click="worktreeAction(worktree, 'removeWorktreeContainers')"
+              >
+                <Trash2 class="h-3.5 w-3.5" />
+              </Button>
+            </Tooltip>
           </div>
         </div>
       </div>

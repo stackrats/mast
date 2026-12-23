@@ -105,6 +105,24 @@ export function saveSidebarWidth(width: number): void {
   local?.setItem(SIDEBAR_KEY, String(width));
 }
 
+// The details panel on a page's right side, dragged by its edge like the
+// sidebar is by its own.
+const SIDE_PANEL_KEY = "mast.sidePanelWidth";
+export const SIDE_PANEL_MIN_WIDTH = 260;
+export const SIDE_PANEL_MAX_WIDTH = 720;
+export const SIDE_PANEL_DEFAULT_WIDTH = 320;
+
+export function loadSidePanelWidth(): number {
+  const raw = Number(local?.getItem(SIDE_PANEL_KEY));
+  return Number.isFinite(raw) && raw >= SIDE_PANEL_MIN_WIDTH && raw <= SIDE_PANEL_MAX_WIDTH
+    ? raw
+    : SIDE_PANEL_DEFAULT_WIDTH;
+}
+
+export function saveSidePanelWidth(width: number): void {
+  local?.setItem(SIDE_PANEL_KEY, String(Math.round(width)));
+}
+
 // Whether the sidebar is docked open. Open until the user shuts it, and only
 // the user shuts it — a window too narrow to dock one floats it instead
 // (lib/layout's overlay mode) without touching this, so a tiled window does

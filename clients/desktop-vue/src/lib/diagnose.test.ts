@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import type { DiagnosticFinding } from "../bindings";
-import { findingKey, orderIssues, stillReported } from "./diagnose";
+import { findingKey, groupIssues, orderIssues, runSummary, stillReported } from "./diagnose";
 
 function finding(over: Partial<DiagnosticFinding>): DiagnosticFinding {
   return {
@@ -57,5 +57,33 @@ describe("diagnose issue list", () => {
     expect(stillReported(report([finding({ title: "reworded" })]), issue!)).toBe(true);
     expect(stillReported(report([finding({ project: "p2" })]), issue!)).toBe(false);
     expect(stillReported(report([]), issue!)).toBe(false);
+  });
+
+  it("groups issues under headings and leaves out the empty ones", () => {
+    const issues = orderIssues(
+      [],
+      [finding({ check: "note", severity: "info" }), finding({ check: "bad", severity: "error" })],
+    );
+    expect(groupIssues(issues).map((g) => [g.id, g.issues.map((i) => i.finding.check)])).toEqual([
+      ["errors", ["bad"]],
+      ["notes", ["note"]],
+    ]);
+    expect(groupIssues([])).toEqual([]);
+  });
+
+  it("lists a failed operation's repair as something to fix, whatever its severity", () => {
+    const issues = orderIssues(
+      [finding({ check: "operation-failure", severity: "warning" })],
+      [finding({ check: "bad", severity: "error" })],
+    );
+    const [toFix, ...rest] = groupIssues(issues);
+    expect(toFix!.issues.map((i) => i.finding.check)).toEqual(["operation-failure", "bad"]);
+    expect(rest).toEqual([]);
+  });
+
+  it("says what an earlier run found", () => {
+    expect(runSummary({ errors: 0, warnings: 0 })).toBe("clean");
+    expect(runSummary({ errors: 1, warnings: 0 })).toBe("1 error");
+    expect(runSummary({ errors: 2, warnings: 1 })).toBe("2 errors, 1 warning");
   });
 });

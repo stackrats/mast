@@ -677,7 +677,7 @@ watch(
           </p>
           <div v-else>
             <div
-              class="flex items-center gap-2 border-b border-slate-100 pb-1 text-[11px] font-medium tracking-wide text-slate-400 dark:border-slate-800"
+              class="flex items-center gap-2 border-b border-slate-100 pb-1 text-[11px] font-medium text-slate-400 dark:border-slate-800"
             >
               <button
                 :class="['min-w-0 flex-1 text-left', SORT_HEADER_CLASS]"

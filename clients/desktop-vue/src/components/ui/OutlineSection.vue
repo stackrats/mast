@@ -26,10 +26,10 @@ const folded = useFold(id, defaultFolded);
 
 <template>
   <section>
-    <div class="flex min-h-8 items-center gap-2">
+    <div class="flex min-h-8 items-center gap-1.5">
       <button
         type="button"
-        class="flex min-w-0 flex-1 items-center gap-1.5 rounded-md py-1 text-left focus-visible:outline-2 focus-visible:outline-slate-400"
+        class="flex min-w-0 items-center gap-1.5 rounded-md py-1 text-left focus-visible:outline-2 focus-visible:outline-slate-400"
         :aria-expanded="!folded"
         @click="folded = !folded"
       >
@@ -42,8 +42,9 @@ const folded = useFold(id, defaultFolded);
         </span>
         <span class="min-w-0 truncate text-xs text-slate-400">{{ summary }}</span>
       </button>
-      <Hint v-if="hint" :text="hint" />
-      <div v-if="$slots.actions" class="flex shrink-0 items-center gap-1">
+      <!-- Beside what it explains, as every other hint is. -->
+      <Hint v-if="hint" :text="hint" class="shrink-0" />
+      <div v-if="$slots.actions" class="ml-auto flex shrink-0 items-center gap-1">
         <slot name="actions" />
       </div>
     </div>

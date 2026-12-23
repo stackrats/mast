@@ -7,9 +7,11 @@ import { ref, watch } from "vue";
 import { Wrench } from "lucide-vue-next";
 
 import type { ProjectId, RepairOffer, RepairPlan } from "../../bindings";
+import { riskBadge } from "../../lib/diagnose";
 import { runActionCollecting, type OutputLine } from "../../lib/operations";
 import { repairPreview } from "../../lib/transport";
 import { useEngineStore } from "../../stores/engine";
+import Badge from "./Badge.vue";
 import Button from "./Button.vue";
 import Checkbox from "./Checkbox.vue";
 import Modal from "./Modal.vue";
@@ -26,12 +28,6 @@ const applying = ref(false);
 const applied = ref(false);
 const lines = ref<OutputLine[]>([]);
 const error = ref<string | null>(null);
-
-const riskLabel: Record<string, string> = {
-  safe: "safe",
-  caution: "caution",
-  highRisk: "high risk",
-};
 
 async function show() {
   open.value = true;
@@ -84,20 +80,9 @@ async function apply() {
 
   <Modal v-model:open="open" :title="repair.title">
     <div class="space-y-3">
-      <p class="text-xs font-medium text-slate-700 dark:text-slate-200">
-        <span
-          class="rounded px-1.5 py-0.5 text-[10px] font-semibold tracking-wide uppercase"
-          :class="
-            repair.risk === 'highRisk'
-              ? 'bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-300'
-              : repair.risk === 'caution'
-                ? 'bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-300'
-                : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
-          "
-        >
-          {{ riskLabel[repair.risk] }}
-        </span>
-      </p>
+      <Badge :variant="riskBadge[repair.risk].variant" class="text-[11px] normal-case">
+        {{ riskBadge[repair.risk].label }}
+      </Badge>
       <p class="text-xs text-slate-500 dark:text-slate-400">{{ repair.description }}</p>
 
       <p v-if="loading" class="text-xs text-slate-400">Working out what would change…</p>
