@@ -1242,7 +1242,25 @@ impl Engine {
             }
         }
         let ctx = self.gather_diag_ctx(project.map(|p| p.0.as_str())).await;
-        let (checks_run, mut findings) = mast_diagnostics::run_all(&ctx);
+        let (mut checks_run, mut findings) = mast_diagnostics::run_all(&ctx);
+        for e in self.inner.state.lock().unwrap().projects.values() {
+            if project.is_some_and(|id| id != &e.summary.id) {
+                continue;
+            }
+            if let Some(app) = &e.summary.host_app {
+                checks_run += 1;
+                for issue in &app.issues {
+                    findings.push(Finding {
+                        check: "host-runtime",
+                        severity: Severity::Warning,
+                        title: "Native Laravel setup".into(),
+                        detail: issue.clone(),
+                        project: Some(e.record.id.clone()),
+                        repair: None,
+                    });
+                }
+            }
+        }
         let taken_unix = now_unix();
 
         match project {

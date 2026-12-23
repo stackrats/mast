@@ -19,7 +19,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.9.1"
+version = "0.10.0"
 edition = "2024"
 
 [workspace.dependencies]
@@ -46,6 +46,7 @@ tokio = { version = "1", features = [
   "time",
   "process",
   "fs",
+  "net",
   "io-util",
 ] }
 tokio-util = "0.7"

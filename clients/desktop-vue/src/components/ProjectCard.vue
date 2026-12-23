@@ -1,39 +1,52 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import {
+  Activity,
   Archive,
+  ArrowLeft,
   Bot,
+  Box,
+  Boxes,
   Brush,
   Camera,
   ChartColumn,
   Check,
   ChevronDown,
   CircleStop,
+  Clock,
   Copy,
-  Cpu,
   Database,
+  Ellipsis,
   FileCog,
   Globe,
   Hammer,
   Loader2,
   Lock,
+  Moon,
+  Mail,
   Plus,
   FolderOpen,
+  HardDrive,
+  Info,
+  ListOrdered,
   GitBranch,
-  MemoryStick,
   Pencil,
   Play,
   Puzzle,
   RotateCw,
   ScrollText,
+  Search,
+  Server,
   Share2,
   SquareCode,
   SquareTerminal,
   Stethoscope,
+  Terminal,
   Trash2,
   TriangleAlert,
   Wrench,
   X,
+  Zap,
 } from "lucide-vue-next";
 import { useQRCode } from "@vueuse/integrations/useQRCode";
 import {
@@ -46,7 +59,6 @@ import {
 } from "reka-ui";
 
 import type {
-  LaravelLogReport,
   PhpRuntimeReport,
   ProcessState,
   ProjectCommand,
@@ -57,10 +69,10 @@ import { cleanupPlan, hasAgentWork } from "../lib/agents";
 import { isHostCommand } from "../lib/localDomains";
 import { iconButtonClass, menuContentClass, menuItemClass, menuSeparatorClass } from "../lib/menu";
 import { formatBytes, formatCores, rollupByProject, series } from "../lib/usage";
-import { processStatus, statusBadgeVariant, statusDot } from "../lib/status";
+import { nativeLabel, processStatus, statusDot } from "../lib/status";
 import { stripAnsi } from "../lib/ansi";
 import { formatElapsed, useElapsed } from "../lib/elapsed";
-import { envReport, laravelLog, phpRuntime } from "../lib/transport";
+import { envReport, phpRuntime } from "../lib/transport";
 import {
   commandDomainKey,
   commandKey,
@@ -80,12 +92,14 @@ import AnsiText from "./ui/AnsiText.vue";
 import Badge from "./ui/Badge.vue";
 import Button from "./ui/Button.vue";
 import Checkbox from "./ui/Checkbox.vue";
-import Chip from "./ui/Chip.vue";
 import FixButton from "./ui/FixButton.vue";
-import Hint from "./ui/Hint.vue";
 import Sparkline from "./ui/Sparkline.vue";
 import Tooltip from "./ui/Tooltip.vue";
 import Input from "./ui/Input.vue";
+import HostAppControls from "./HostAppControls.vue";
+import RecentActivity from "./RecentActivity.vue";
+import OutlineRow from "./ui/OutlineRow.vue";
+import OutlineSection from "./ui/OutlineSection.vue";
 import Modal from "./ui/Modal.vue";
 import Select from "./ui/Select.vue";
 
@@ -95,7 +109,15 @@ const store = useEngineStore();
 
 const op = computed(() => store.operations[project.id]);
 const processes = computed(() => project.processes ?? []);
+const hostOnly = computed(() => project.hostApp && project.composeProjectName == null);
 const opRunning = computed(() => op.value != null && op.value.terminal === null);
+
+/** What the header's dot means, for its tooltip. */
+const statusText = computed(() => {
+  if (opRunning.value) return op.value?.cancelling ? "Cancelling…" : `${op.value?.label ?? ""}…`;
+  const word = project.hostApp?.phase ?? project.status;
+  return word.charAt(0).toUpperCase() + word.slice(1);
+});
 const hasRepairs = computed(() =>
   store.failedProjectOperations(project.id).some(([, operation]) => operation.fixes.length > 0),
 );
@@ -110,12 +132,6 @@ const locked = computed(() => store.readOnly || opRunning.value);
 
 /** Tinker execs into the app container, so it needs one to exist. */
 const tinkerReady = computed(() => project.status === "running" || project.status === "degraded");
-
-/** A trace named a file; open it at that line. The engine re-checks that the
- * path stays inside the project. */
-function openTraceFile(file: string, line: number | null) {
-  void store.run({ type: "openProjectFile", id: project.id, file, line });
-}
 
 const elapsed = useElapsed(
   computed(() => (opRunning.value ? (op.value?.startedAt ?? null) : null)),
@@ -155,6 +171,42 @@ const cpuHistory = computed(() =>
 );
 const showEnv = ref(false);
 
+const serviceCounts = computed(() => ({
+  total: project.services.length,
+  running: project.services.filter((s) => s.state === "running").length,
+  unhealthy: project.services.filter((s) => s.health === "unhealthy").length,
+}));
+
+/** What kind of thing a service is, from what it exposes and what it is
+ * called: compose files do not say, and the name is how people tell. */
+function serviceIcon(service: ServiceState) {
+  const name = service.name.toLowerCase();
+  if (service.dbPort != null || /mysql|maria|postgres|pgsql|mongo/.test(name)) return Database;
+  if (/redis|valkey|memcache|dragonfly/.test(name)) return Zap;
+  if (/mail|smtp/.test(name)) return Mail;
+  if (/meili|typesense|elastic|opensearch|search/.test(name)) return Search;
+  if (/minio|s3|storage/.test(name)) return HardDrive;
+  if (/laravel|app|web|php|nginx|caddy|octane/.test(name)) return Server;
+  return Box;
+}
+
+const healthWord: Partial<Record<ServiceState["health"], string>> = {
+  healthy: "healthy",
+  unhealthy: "unhealthy",
+  starting: "health check pending",
+};
+
+/** The tile's second line: state, health, and what it offers. */
+function serviceSummary(service: ServiceState): string {
+  const parts: string[] = [service.state ?? "not created"];
+  const health = healthWord[service.health];
+  if (health && service.state === "running") parts.push(health);
+  if (service.dbPort != null) parts.push(`port ${service.dbPort}`);
+  if (service.uiUrl) parts.push("web UI");
+  if (service.orphaned) parts.push("leftover");
+  return parts.join(" · ");
+}
+
 function serviceDot(service: ServiceState): string {
   if (service.health === "unhealthy") return "bg-red-500";
   if (service.state === "running")
@@ -163,6 +215,154 @@ function serviceDot(service: ServiceState): string {
   if (service.state == null) return "bg-slate-300";
   return "bg-slate-400";
 }
+
+// --- the inspector: whatever the outline has selected, or the project ---
+type Inspected = { kind: "service" | "process" | "command"; name: string };
+const inspected = ref<Inspected | null>(null);
+
+/** Select a row for the inspector; selecting it again goes back to the
+ * project overview. */
+function inspect(kind: Inspected["kind"], name: string) {
+  const current = inspected.value;
+  inspected.value = current?.kind === kind && current.name === name ? null : { kind, name };
+}
+function isInspected(kind: Inspected["kind"], name: string): boolean {
+  return inspected.value?.kind === kind && inspected.value.name === name;
+}
+
+// Each resolves against the live project, so a row that disappears (a
+// service dropped from compose, a command deleted) falls back to the overview.
+const inspectedService = computed(() =>
+  inspected.value?.kind === "service"
+    ? (project.services.find((s) => s.name === inspected.value!.name) ?? null)
+    : null,
+);
+const inspectedProcess = computed(() =>
+  inspected.value?.kind === "process"
+    ? (processes.value.find((p) => p.id === inspected.value!.name) ?? null)
+    : null,
+);
+const inspectedCommand = computed(() =>
+  inspected.value?.kind === "command"
+    ? (commands.value.find((c) => c.name === inspected.value!.name) ?? null)
+    : null,
+);
+const inspecting = computed(
+  () =>
+    inspectedService.value != null ||
+    inspectedProcess.value != null ||
+    inspectedCommand.value != null,
+);
+
+/** Arrow keys walk the outline's rows; Escape puts the overview back. */
+function onOutlineKeydown(event: KeyboardEvent) {
+  if (event.key === "Escape" && inspected.value) {
+    inspected.value = null;
+    return;
+  }
+  if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+  const target = event.target as HTMLElement;
+  if (!target.matches("[data-outline-row]")) return;
+  const rows = [
+    ...(event.currentTarget as HTMLElement).querySelectorAll<HTMLElement>("[data-outline-row]"),
+  ];
+  const next = rows[rows.indexOf(target) + (event.key === "ArrowDown" ? 1 : -1)];
+  if (next) {
+    event.preventDefault();
+    next.focus();
+  }
+}
+
+/** One service's share of the machine, or null when it is not running. */
+function serviceUsage(name: string) {
+  return (
+    store.latestUsage?.services.find((s) => s.project === project.id && s.service === name) ?? null
+  );
+}
+function serviceCpuHistory(name: string): number[] {
+  return series(
+    store.usage,
+    (sample) =>
+      sample.services.find((s) => s.project === project.id && s.service === name)?.cpuCores ?? 0,
+  );
+}
+
+/** Per-row Start only while the project is up: on a stopped project every
+ * row would offer it, and the header's Start is the one that means it. */
+const projectUp = computed(() => project.status === "running" || project.status === "degraded");
+
+function processIcon(id: string) {
+  if (/queue|horizon|work/.test(id)) return ListOrdered;
+  if (/schedul|cron/.test(id)) return Clock;
+  if (/vite|dev/.test(id)) return Zap;
+  return Activity;
+}
+
+/** The newest lines of an operation, for the inspector's recent output. */
+function tail(lines: { line: string; stderr: boolean }[] | undefined, n = 8) {
+  return (lines ?? []).slice(-n);
+}
+
+const servicesSummary = computed(() => {
+  const { total, running, unhealthy } = serviceCounts.value;
+  if (total === 0) return "none defined";
+  const parts = [running === total ? `${total} running` : `${running} of ${total} running`];
+  if (unhealthy) parts.push(`${unhealthy} unhealthy`);
+  return parts.join(" · ");
+});
+
+const processesSummary = computed(() => {
+  const list = processes.value;
+  const stopped = list.filter((p) => !processView(p).active).map((p) => p.title);
+  const running = list.length - stopped.length;
+  const head =
+    running === list.length ? `${running} running` : `${running} of ${list.length} running`;
+  return stopped.length > 0 && stopped.length <= 2
+    ? `${head} · ${stopped.join(", ")} stopped`
+    : head;
+});
+
+const commandsSummary = computed(() => {
+  const list = commands.value;
+  if (list.length === 0) return "none yet";
+  const running = list.filter((c) => commandRunning(c.name)).map((c) => c.name);
+  if (running.length === 0) return `${list.length} saved`;
+  const rest = list.length - running.length;
+  return `${running.join(", ")} running${rest > 0 ? ` · ${rest} more` : ""}`;
+});
+
+const configSummary = computed(() => {
+  const parts = [".env", servedDomains.value.length > 0 ? "HTTPS on" : "HTTPS off"];
+  if (project.php) {
+    parts.push(`PHP ${project.php.current}`);
+    if (project.php.node) parts.push(`Node ${project.php.node}`);
+  }
+  if (!project.hostApp) parts.push(sharing.value ? "sharing" : "share off");
+  return parts.join(" · ");
+});
+
+const agentsSummary = computed(() => {
+  const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  const parts: string[] = [];
+  const sessions = project.agentSessions?.length ?? 0;
+  const trees = project.worktrees?.length ?? 0;
+  const runs = project.hostRuns?.length ?? 0;
+  if (sessions) parts.push(`${plural(sessions, "agent")} working`);
+  if (trees) parts.push(plural(trees, "worktree"));
+  if (runs)
+    parts.push(`${plural(runs, "process")} on this machine`.replace("processs", "processes"));
+  return parts.join(" · ");
+});
+
+const runningProcesses = computed(
+  () => processes.value.filter((p) => processView(p).active).length,
+);
+const runningCommands = computed(() => commands.value.filter((c) => commandRunning(c.name)).length);
+
+/** The workspaces this project belongs to, linked under its name. */
+const homes = computed(() =>
+  store.workspaces.filter((ws) => ws.members.some((m) => m.project === project.id)),
+);
 
 function lifecycle(
   label: string,
@@ -208,8 +408,6 @@ function processView(process: ProcessState) {
     error: operation?.terminal === "failed" ? operation.error : null,
   };
 }
-
-const rowLabelClass = "text-[11px] font-medium tracking-wide text-slate-400";
 
 // What agents have going in this project beyond its app container, which
 // the row above lists already (ADR-0012).
@@ -309,64 +507,14 @@ function commandDomain(name: string) {
   return project.commandDomains?.find((c) => c.command === name) ?? null;
 }
 
-// --- laravel.log viewer: the app's own log, parsed — an error and its
-// stack trace read as one entry, not two hundred raw lines ---
-const appLogOpen = ref(false);
-const appLog = ref<LaravelLogReport | null>(null);
-const appLogError = ref<string | null>(null);
-const appLogFilter = ref<"all" | "warnings" | "errors">("all");
-const appLogFilters = [
-  { id: "all", label: "All" },
-  { id: "warnings", label: "Warnings+" },
-  { id: "errors", label: "Errors" },
-] as const;
-const appLogExpanded = ref<Set<number>>(new Set());
-async function loadAppLog() {
-  appLogError.value = null;
-  try {
-    appLog.value = await laravelLog(project.id);
-  } catch (e) {
-    appLog.value = null;
-    appLogError.value = String(e);
-  }
-}
-watch(appLogOpen, (open) => {
-  if (!open) return;
-  appLog.value = null;
-  appLogExpanded.value = new Set();
-  void loadAppLog();
-});
-const ERROR_LEVELS = ["ERROR", "CRITICAL", "ALERT", "EMERGENCY"];
-const appLogEntries = computed(() => {
-  const entries = appLog.value?.entries ?? [];
-  if (appLogFilter.value === "errors") {
-    return entries.filter((e) => ERROR_LEVELS.includes(e.level));
-  }
-  if (appLogFilter.value === "warnings") {
-    return entries.filter((e) => ERROR_LEVELS.includes(e.level) || e.level === "WARNING");
-  }
-  return entries;
-});
-function levelBadge(level: string): string {
-  if (ERROR_LEVELS.includes(level)) {
-    return "bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-300";
-  }
-  if (level === "WARNING" || level === "NOTICE") {
-    return "bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-300";
-  }
-  return "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300";
-}
-function toggleAppLogRow(i: number) {
-  const next = new Set(appLogExpanded.value);
-  if (next.has(i)) next.delete(i);
-  else next.add(i);
-  appLogExpanded.value = next;
-}
-
 // --- DB connection card: host/port from the resolved model, credentials
 // from .env — everything a GUI client asks for, without grepping compose
 // files. Fetched on open so it is never stale. ---
-const connService = ref<ServiceState | null>(null);
+/** The database service on show in the inspector, whose connection details
+ * are fetched while it stays there. */
+const connService = computed(() =>
+  inspectedService.value?.dbPort != null ? inspectedService.value : null,
+);
 /** The service whose data-snapshots dialog is open, or null. */
 const snapshotsService = ref<ServiceState | null>(null);
 const snapshotsOpen = computed({
@@ -375,39 +523,40 @@ const snapshotsOpen = computed({
     if (!value) snapshotsService.value = null;
   },
 });
-const connOpen = computed({
-  get: () => connService.value != null,
-  set: (open: boolean) => {
-    if (!open) connService.value = null;
-  },
-});
 const connRows = ref<{ label: string; value: string; mask?: boolean }[] | null>(null);
 const connUri = ref<string | null>(null);
 const connCopied = ref<string | null>(null);
-watch(connService, async (service) => {
-  if (!service || service.dbPort == null) return;
-  connRows.value = null;
-  connUri.value = null;
-  try {
-    const report = await envReport(project.id);
-    const env = (key: string) => report.entries.find((e) => e.key === key)?.value?.trim() || null;
-    const port = String(service.dbPort);
-    const database = env("DB_DATABASE") ?? "laravel";
-    const username = env("DB_USERNAME") ?? "sail";
-    const password = env("DB_PASSWORD") ?? "password";
-    connRows.value = [
-      { label: "Host", value: "127.0.0.1" },
-      { label: "Port", value: port },
-      { label: "Database", value: database },
-      { label: "Username", value: username },
-      { label: "Password", value: password, mask: true },
-    ];
-    const scheme = env("DB_CONNECTION") === "pgsql" ? "postgresql" : "mysql";
-    connUri.value = `${scheme}://${encodeURIComponent(username)}:${encodeURIComponent(password)}@127.0.0.1:${port}/${database}`;
-  } catch {
-    connRows.value = [];
-  }
-});
+// Keyed on the service and its port, not the object: every project patch
+// brings new service objects, and .env should not be re-read for each.
+watch(
+  () => (connService.value ? `${connService.value.name}:${connService.value.dbPort}` : null),
+  async (key) => {
+    const service = connService.value;
+    if (!key || !service || service.dbPort == null) return;
+    connRows.value = null;
+    connUri.value = null;
+    try {
+      const report = await envReport(project.id);
+      const env = (key: string) => report.entries.find((e) => e.key === key)?.value?.trim() || null;
+      const port = String(service.dbPort);
+      const database = env("DB_DATABASE") ?? "laravel";
+      const username = env("DB_USERNAME") ?? "sail";
+      const password = env("DB_PASSWORD") ?? "password";
+      connRows.value = [
+        { label: "Host", value: "127.0.0.1" },
+        { label: "Port", value: port },
+        { label: "Database", value: database },
+        { label: "Username", value: username },
+        { label: "Password", value: password, mask: true },
+      ];
+      const scheme = env("DB_CONNECTION") === "pgsql" ? "postgresql" : "mysql";
+      connUri.value = `${scheme}://${encodeURIComponent(username)}:${encodeURIComponent(password)}@127.0.0.1:${port}/${database}`;
+    } catch {
+      connRows.value = [];
+    }
+  },
+  { immediate: true },
+);
 async function copyConn(label: string, value: string) {
   await navigator.clipboard.writeText(value);
   connCopied.value = label;
@@ -695,51 +844,54 @@ async function applyExtensions() {
     extensions: [...managedExts.value],
   });
 }
-
-// Two-step clear for the app log: first click arms, second truncates —
-// destructive enough for a pause, not enough for a whole modal.
-const appLogClearArmed = ref(false);
-async function clearAppLog() {
-  if (!appLogClearArmed.value) {
-    appLogClearArmed.value = true;
-    setTimeout(() => (appLogClearArmed.value = false), 3000);
-    return;
-  }
-  appLogClearArmed.value = false;
-  await store.run({ type: "clearLaravelLog", id: project.id });
-  setTimeout(() => void loadAppLog(), 300);
-}
 </script>
 
 <template>
-  <div
-    class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-slate-900"
-  >
-    <!-- Wraps. The button group is fixed-width and used to sit beside the
-         title unconditionally, so in a narrow tile the title column was
-         handed whatever was left — about 120px — and the path broke
-         character by character down it. With `flex-wrap` and a minimum basis
-         the title column claims the whole first row when the two cannot
-         share one, and the buttons take the next. -->
-    <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-      <div class="min-w-0 flex-1 basis-56">
+  <!-- A workbench: the project's outline on the left, whatever is selected in
+       it on the right (the project itself when nothing is), and its output in
+       the logs panel underneath. Each side scrolls on its own; in a narrow
+       window they stack, and a selection takes the whole width. -->
+  <div class="@container flex min-h-0 flex-1 flex-col">
+    <header
+      class="flex flex-wrap items-start justify-between gap-x-4 gap-y-2 border-b border-slate-200 px-5 pt-4 pb-3 dark:border-slate-800"
+    >
+      <!-- Wraps. With `flex-wrap` and a minimum basis the title column claims
+           the whole first row when it cannot share one with the buttons. -->
+      <div class="min-w-0 flex-1 basis-80">
         <!-- nowrap + truncating title: late-arriving badges (git info lands
              after the first reconcile) may shorten the name but never re-wrap
              the header, so nothing below jumps. -->
         <div class="flex items-center gap-2 overflow-hidden">
-          <h2 class="truncate font-semibold text-slate-900 dark:text-slate-100">
+          <!-- A dot, not a chip: the header has little room. Mid-operation the
+               stored status describes where the project is coming from
+               ("stopped" all through a rebuild), so the dot spins and the
+               tooltip says what is happening instead. -->
+          <Tooltip :text="statusText">
+            <span
+              class="flex w-3 shrink-0 items-center justify-center"
+              role="img"
+              :aria-label="statusText"
+            >
+              <Loader2
+                v-if="opRunning || project.status === 'starting'"
+                class="h-3 w-3 animate-spin text-amber-500"
+              />
+              <Moon
+                v-else-if="project.hostApp?.phase === 'sleeping'"
+                class="h-3 w-3 text-sky-500"
+              />
+              <span v-else class="h-2 w-2 rounded-full" :class="statusDot[project.status]" />
+            </span>
+          </Tooltip>
+          <h1 class="truncate text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100">
             {{ project.name }}
-          </h2>
-          <!-- Mid-operation the stored status describes where the project is
-               coming from ("stopped" all through a rebuild), which is the one
-               reading guaranteed to be wrong. Say what is happening instead. -->
-          <Badge v-if="opRunning" variant="warning" class="shrink-0">
-            <Loader2 class="h-3 w-3 animate-spin" />
-            {{ op.cancelling ? "cancelling" : op.label }}
-          </Badge>
-          <Badge v-else :variant="statusBadgeVariant[project.status]" class="shrink-0">
-            <Loader2 v-if="project.status === 'starting'" class="h-3 w-3 animate-spin" />
-            {{ project.status }}
+          </h1>
+          <Badge
+            v-if="nativeLabel(project.framework)"
+            variant="outline"
+            class="shrink-0 normal-case"
+          >
+            {{ nativeLabel(project.framework) }}
           </Badge>
           <Tooltip
             v-if="project.isSail"
@@ -763,22 +915,213 @@ async function clearAppLog() {
             </Badge>
           </Tooltip>
         </div>
-        <!-- One line, clipped at the start: the tail of a path is the part
-             that names the project, and the head is the part everyone's
-             paths share. `break-all` wrapped it character by character. The
-             full path is a hover away. `dir="rtl"` puts the ellipsis at the
-             start; `text-left` keeps the text where a path belongs, since rtl
-             alone also flushes it right. `bdi` stops the punctuation being
-             reordered. -->
-        <p
-          class="mt-0.5 truncate text-left font-mono text-xs text-slate-400"
-          dir="rtl"
-          :title="project.path"
+        <!-- Where it answers, then where it lives. The path is clipped at the
+             start: its tail names the project, and the head is the part
+             everyone's paths share. `dir="rtl"` puts the ellipsis there,
+             `text-left` keeps the text where a path belongs, and `bdi` stops
+             the punctuation being reordered. -->
+        <div class="mt-1 flex min-w-0 items-center gap-1.5 text-xs text-slate-400">
+          <Tooltip v-if="project.appUrl" :text="`Open ${project.appUrl} in your browser.`">
+            <button
+              type="button"
+              class="flex shrink-0 items-center gap-1 rounded font-medium text-slate-700 hover:underline focus-visible:outline-2 focus-visible:outline-slate-400 dark:text-slate-200"
+              @click="store.run({ type: 'openInBrowser', id: project.id })"
+            >
+              <Lock
+                v-if="project.appUrl.startsWith('https:')"
+                class="h-3 w-3 text-emerald-600 dark:text-emerald-400"
+              />
+              <Globe v-else class="h-3 w-3" />
+              {{ project.appUrl }}
+            </button>
+          </Tooltip>
+          <span v-if="project.appUrl" aria-hidden="true">·</span>
+          <!-- The workspaces it starts with, one click back to each. -->
+          <template v-for="ws in homes" :key="ws.id">
+            <button
+              type="button"
+              class="flex shrink-0 items-center gap-1 rounded hover:text-slate-700 focus-visible:outline-2 focus-visible:outline-slate-400 dark:hover:text-slate-200"
+              @click="store.selection = { kind: 'workspace', id: ws.id }"
+            >
+              <Boxes class="h-3 w-3" /> {{ ws.name }}
+            </button>
+            <span aria-hidden="true">·</span>
+          </template>
+          <p class="min-w-0 truncate text-left font-mono" dir="rtl" :title="project.path">
+            <bdi>{{ project.path }}</bdi>
+          </p>
+        </div>
+        <!-- Everything to open, in one row under where it lives, so it can
+             all be seen at once: icons, each named by its tooltip. Opening
+             never changes the project, so these stay usable read-only and
+             mid-operation. -->
+        <div
+          class="mt-2 -ml-1.5 flex flex-wrap items-center gap-x-3"
+          role="toolbar"
+          aria-label="Open"
         >
-          <bdi>{{ project.path }}</bdi>
-        </p>
+          <div class="flex items-center">
+            <Tooltip v-if="project.appUrl" :text="`Open ${project.appUrl} in your browser.`">
+              <Button
+                variant="ghost"
+                size="icon"
+                aria-label="Open app"
+                @click="store.run({ type: 'openInBrowser', id: project.id })"
+              >
+                <Globe
+                  class="h-3.5 w-3.5"
+                  :class="projectUp ? 'text-emerald-600 dark:text-emerald-400' : ''"
+                />
+              </Button>
+            </Tooltip>
+            <Tooltip text="Open the project in your editor (configure in Settings).">
+              <Button
+                variant="ghost"
+                size="icon"
+                aria-label="Open in editor"
+                @click="store.run({ type: 'openInEditor', id: project.id })"
+              >
+                <Pencil class="h-3.5 w-3.5" />
+              </Button>
+            </Tooltip>
+            <Tooltip text="Open a terminal at the project root.">
+              <Button
+                variant="ghost"
+                size="icon"
+                aria-label="Open a terminal"
+                @click="store.run({ type: 'openTerminal', id: project.id })"
+              >
+                <SquareTerminal class="h-3.5 w-3.5" />
+              </Button>
+            </Tooltip>
+            <!-- The REPL one click away, nothing needed on the host. Only for
+                 projects with an app container to exec into. -->
+            <Tooltip
+              v-if="project.isSail"
+              :text="
+                tinkerReady
+                  ? 'Open a terminal running artisan tinker in the app container.'
+                  : 'artisan tinker needs the app container — start the project first.'
+              "
+            >
+              <Button
+                variant="ghost"
+                size="icon"
+                aria-label="Open tinker"
+                :disabled="!tinkerReady"
+                @click="store.run({ type: 'openTinker', id: project.id })"
+              >
+                <SquareCode class="h-3.5 w-3.5" />
+              </Button>
+            </Tooltip>
+            <Tooltip text="Reveal the project in your file manager.">
+              <Button
+                variant="ghost"
+                size="icon"
+                aria-label="Show in file manager"
+                @click="store.run({ type: 'revealInFileManager', id: project.id })"
+              >
+                <FolderOpen class="h-3.5 w-3.5" />
+              </Button>
+            </Tooltip>
+          </div>
+          <div class="flex items-center">
+            <Tooltip
+              text="Environment: .env with validation, secret masking and the .env.example diff."
+            >
+              <Button variant="ghost" size="icon" aria-label="Environment" @click="showEnv = true">
+                <FileCog class="h-3.5 w-3.5" />
+              </Button>
+            </Tooltip>
+            <Tooltip
+              :text="
+                servedDomains.length > 0
+                  ? `HTTPS & domains: ${servedDomains.map((d) => `https://${d}`).join(', ')}`
+                  : 'HTTPS & domains: serve the app at a trusted https://….test address.'
+              "
+            >
+              <Button
+                variant="ghost"
+                size="icon"
+                class="relative"
+                aria-label="HTTPS and domains"
+                @click="openHttps()"
+              >
+                <Lock class="h-3.5 w-3.5" />
+                <span
+                  v-if="servedDomains.length > 0"
+                  class="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-emerald-500"
+                />
+              </Button>
+            </Tooltip>
+            <Tooltip
+              v-if="!project.hostApp"
+              :text="
+                sharing
+                  ? `Shared at ${project.shareUrl ?? '…'}`
+                  : 'Share: publish the running app at a temporary public URL.'
+              "
+            >
+              <Button
+                variant="ghost"
+                size="icon"
+                class="relative"
+                aria-label="Share"
+                @click="shareOpen = true"
+              >
+                <Share2 class="h-3.5 w-3.5" />
+                <span
+                  v-if="sharing"
+                  class="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-emerald-500"
+                />
+              </Button>
+            </Tooltip>
+            <Tooltip
+              v-if="!project.hostApp"
+              text="App log: storage/logs/laravel.log, in the panel below."
+            >
+              <Button variant="ghost" size="icon" aria-label="App log" @click="store.showAppLog()">
+                <ScrollText class="h-3.5 w-3.5" />
+              </Button>
+            </Tooltip>
+            <Tooltip text="Usage: CPU and memory by service, in the panel below.">
+              <Button
+                variant="ghost"
+                size="icon"
+                aria-label="Usage breakdown"
+                @click="store.showResources()"
+              >
+                <ChartColumn class="h-3.5 w-3.5" />
+              </Button>
+            </Tooltip>
+          </div>
+          <div class="flex items-center">
+            <Tooltip
+              :text="
+                hasRepairs
+                  ? 'A one-click fix for the last failure is waiting in Diagnose.'
+                  : 'Run the diagnostic checks scoped to this project.'
+              "
+            >
+              <Button
+                variant="ghost"
+                size="icon"
+                class="relative"
+                aria-label="Diagnose"
+                @click="emit('diagnose')"
+              >
+                <Stethoscope class="h-3.5 w-3.5" />
+                <span
+                  v-if="hasRepairs"
+                  class="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-amber-500"
+                />
+              </Button>
+            </Tooltip>
+          </div>
+        </div>
       </div>
-      <div class="flex shrink-0 gap-1.5">
+
+      <div class="flex shrink-0 flex-wrap items-center gap-1.5">
         <template v-if="opRunning">
           <Button
             variant="destructive"
@@ -790,723 +1133,1230 @@ async function clearAppLog() {
           </Button>
         </template>
         <template v-else-if="!store.readOnly">
-          <Button
-            v-if="project.status === 'stopped' || project.status === 'failed'"
-            size="sm"
-            :disabled="project.resolutionError != null"
-            @click="lifecycle('start', 'startProject')"
-          >
-            <Play class="h-3.5 w-3.5" /> Start
-          </Button>
-          <template v-else>
-            <Button variant="outline" size="sm" @click="lifecycle('restart', 'restartProject')">
-              <RotateCw class="h-3.5 w-3.5" /> Restart
-            </Button>
-            <Button variant="outline" size="sm" @click="lifecycle('stop', 'stopProject')">
-              <CircleStop class="h-3.5 w-3.5 text-red-600 dark:text-red-400" /> Stop
-            </Button>
-          </template>
+          <!-- Icons, like the workspace header: the name needs the room.
+               The tooltip says what each one does. -->
           <Tooltip
-            text="Rebuild images, pull newer ones and recreate every container — for when the compose config changed underneath the project (e.g. after a git pull). A cold image build can run for half an hour; the card shows what it is doing."
+            v-if="project.status === 'stopped' || project.status === 'failed'"
+            :text="
+              project.resolutionError
+                ? 'Fix the problem above before starting.'
+                : project.hostApp?.phase === 'sleeping'
+                  ? 'Wake'
+                  : 'Start'
+            "
           >
             <Button
               variant="outline"
-              size="sm"
-              :disabled="project.resolutionError != null"
-              @click="lifecycle('rebuild', 'rebuildProject')"
-            >
-              <Hammer class="h-3.5 w-3.5" /> Rebuild
-            </Button>
-          </Tooltip>
-          <Tooltip text="Remove this project from Mast (files stay untouched).">
-            <Button
-              variant="ghost"
               size="icon"
-              @click="store.run({ type: 'removeProject', id: project.id })"
+              :aria-label="project.hostApp?.phase === 'sleeping' ? 'Wake' : 'Start'"
+              :disabled="project.resolutionError != null"
+              @click="lifecycle('start', 'startProject')"
             >
-              <Trash2 class="h-3.5 w-3.5" />
+              <Play class="h-3.5 w-3.5" />
             </Button>
           </Tooltip>
-        </template>
-      </div>
-    </div>
-
-    <div class="mt-2 flex flex-wrap gap-1">
-      <Tooltip text="Open a terminal at the project root.">
-        <Button
-          variant="ghost"
-          size="sm"
-          @click="store.run({ type: 'openTerminal', id: project.id })"
-        >
-          <SquareTerminal class="h-3.5 w-3.5" /> Terminal
-        </Button>
-      </Tooltip>
-      <!-- The REPL one click away, nothing needed on the host. Only for
-           projects with an app container to exec into. -->
-      <Tooltip
-        v-if="project.isSail"
-        :text="
-          tinkerReady
-            ? 'Open a terminal running artisan tinker in the app container.'
-            : 'artisan tinker needs the app container — start the project first.'
-        "
-      >
-        <Button
-          variant="ghost"
-          size="sm"
-          :disabled="!tinkerReady"
-          @click="store.run({ type: 'openTinker', id: project.id })"
-        >
-          <SquareCode class="h-3.5 w-3.5" /> Tinker
-        </Button>
-      </Tooltip>
-      <Tooltip text="Open the project in your editor (configure in Settings).">
-        <Button
-          variant="ghost"
-          size="sm"
-          @click="store.run({ type: 'openInEditor', id: project.id })"
-        >
-          <Pencil class="h-3.5 w-3.5" /> Editor
-        </Button>
-      </Tooltip>
-      <Tooltip text="Reveal the project in your file manager.">
-        <Button
-          variant="ghost"
-          size="sm"
-          @click="store.run({ type: 'revealInFileManager', id: project.id })"
-        >
-          <FolderOpen class="h-3.5 w-3.5" /> Files
-        </Button>
-      </Tooltip>
-      <Tooltip text="Edit .env with validation, secret masking and the .env.example diff.">
-        <Button variant="ghost" size="sm" @click="showEnv = true">
-          <FileCog class="h-3.5 w-3.5" /> Env
-        </Button>
-      </Tooltip>
-      <!-- Only when .env gives an address; the tooltip shows exactly what
-           will open, since APP_PORT can make it differ from APP_URL. -->
-      <Tooltip v-if="project.appUrl" :text="`Open ${project.appUrl} in your browser.`">
-        <Button
-          variant="ghost"
-          size="sm"
-          @click="store.run({ type: 'openInBrowser', id: project.id })"
-        >
-          <Globe class="h-3.5 w-3.5" /> Browser
-        </Button>
-      </Tooltip>
-      <Tooltip
-        :text="
-          sharing
-            ? 'The share tunnel is live — URL, QR code and tunnel output.'
-            : 'Publish the running app at a temporary public URL (sail share).'
-        "
-      >
-        <Button variant="ghost" size="sm" @click="shareOpen = true">
-          <Share2 class="h-3.5 w-3.5" /> Share
-          <span v-if="sharing" class="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-        </Button>
-      </Tooltip>
-      <Tooltip
-        :text="
-          servedDomains.length > 0
-            ? `Serving ${servedDomains.map((d) => `https://${d}`).join(', ')} through the local proxy.`
-            : 'Serve this app and its dev servers at stable, trusted https://…test addresses through a local proxy.'
-        "
-      >
-        <Button variant="ghost" size="sm" @click="openHttps()">
-          <Lock class="h-3.5 w-3.5" /> HTTPS
-          <span v-if="servedDomains.length > 0" class="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-        </Button>
-      </Tooltip>
-      <Tooltip
-        text="storage/logs/laravel.log, parsed — each error with its stack trace as one entry."
-      >
-        <Button variant="ghost" size="sm" @click="appLogOpen = true">
-          <ScrollText class="h-3.5 w-3.5" /> App log
-        </Button>
-      </Tooltip>
-      <Tooltip
-        :text="
-          hasRepairs
-            ? 'A one-click fix for the last failure is waiting in here.'
-            : 'Run the diagnostic checks scoped to this project\'s findings and fixes.'
-        "
-      >
-        <Button variant="ghost" size="sm" @click="emit('diagnose')">
-          <Stethoscope class="h-3.5 w-3.5" /> Diagnose
-          <TriangleAlert v-if="hasRepairs" class="h-3 w-3 text-amber-500" />
-        </Button>
-      </Tooltip>
-    </div>
-
-    <!-- Same rhythm as the tool row above: h-7 rows, px-2 so the icons line up
-       under Terminal/Editor/Files, gap-1 between items. The readings are facts
-       rather than actions, so they carry no hover state — but they must still
-       sit on the row's grid, or the card reads as two unrelated strips.
-
-       Rendered even when stopped, showing dashes, so that live numbers
-       arriving does not shift everything below it — same reason the header
-       reserves room for late git badges. -->
-    <div class="mt-1 flex items-center gap-1 text-xs text-slate-400">
-      <Tooltip
-        :text="
-          usage
-            ? `${formatCores(usage.cpuCores)} of this machine's ${hostCores} cores, across every container in this project.`
-            : 'Nothing running to measure.'
-        "
-      >
-        <span class="flex h-7 items-center gap-1.5 px-2">
-          <Cpu class="h-3.5 w-3.5" />
-          <template v-if="usage">
-            <span class="tabular-nums text-slate-500 dark:text-slate-400">
-              {{ formatCores(usage.cpuCores) }}
-            </span>
-            <span>cores</span>
-            <Sparkline :values="cpuHistory" :floor="SPARKLINE_FLOOR_CORES" />
-          </template>
-          <span v-else>—</span>
-        </span>
-      </Tooltip>
-      <Tooltip
-        :text="
-          usage
-            ? 'Working set across this project — page cache excluded, as docker stats reports it.'
-            : 'Nothing running to measure.'
-        "
-      >
-        <span class="flex h-7 items-center gap-1.5 px-2">
-          <MemoryStick class="h-3.5 w-3.5" />
-          <span v-if="usage" class="tabular-nums text-slate-500 dark:text-slate-400">
-            {{ formatBytes(usage.memoryBytes) }}
-          </span>
-          <span v-else>—</span>
-        </span>
-      </Tooltip>
-      <Tooltip v-if="usage" text="Break this down by service, ranked across every project.">
-        <Button variant="ghost" size="sm" @click="store.showResources()">
-          <ChartColumn class="h-3.5 w-3.5" /> Breakdown
-        </Button>
-      </Tooltip>
-    </div>
-
-    <p
-      v-if="project.resolutionError"
-      class="mt-2 rounded-md border border-amber-200 bg-amber-50 p-2 text-xs text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200"
-    >
-      {{ project.resolutionError }}
-    </p>
-
-    <p
-      v-for="warning in project.warnings"
-      :key="warning"
-      class="mt-2 flex items-start gap-1.5 rounded-md border border-amber-200 bg-amber-50 p-2 text-xs text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200"
-    >
-      <TriangleAlert class="mt-0.5 h-3.5 w-3.5 shrink-0" />
-      {{ warning }}
-    </p>
-
-    <Advisories :project="project" />
-
-    <!-- One clickable chip per service: the whole chip opens a menu with
-         logs/shell plus per-service lifecycle verbs. -->
-    <div class="mt-3">
-      <div class="flex items-center gap-1.5">
-        <p :class="rowLabelClass">Services</p>
-        <Hint
-          text="The containers this project is made of, colored by live state (green running, amber starting, red unhealthy). Click a chip for its logs, an in-container shell, start/stop/restart — and Open UI or connection details when the service has them."
-        />
-      </div>
-      <div class="mt-1.5 flex flex-wrap gap-2">
-        <DropdownMenuRoot v-for="service in project.services" :key="service.name">
-          <DropdownMenuTrigger as-child>
-            <Chip :dot="serviceDot(service)">
-              {{ service.name }}
-              <TriangleAlert v-if="service.orphaned" class="h-3 w-3 text-amber-500" />
-              <ChevronDown class="h-3 w-3 text-slate-400" />
-            </Chip>
-          </DropdownMenuTrigger>
-          <DropdownMenuPortal>
-            <DropdownMenuContent :class="menuContentClass" :side-offset="4" align="start">
-              <div
-                v-if="service.orphaned"
-                class="max-w-56 px-2 py-1.5 text-[11px] leading-snug text-amber-600 dark:text-amber-400"
-              >
-                Leftover container from an earlier compose config — stop it here, or Rebuild the
-                project to replace the whole set.
-              </div>
-              <DropdownMenuSeparator v-if="service.orphaned" :class="menuSeparatorClass" />
-              <DropdownMenuItem
-                v-if="service.uiUrl"
-                :class="menuItemClass"
-                :disabled="service.state !== 'running'"
-                @select="store.run({ type: 'openUrl', url: service.uiUrl })"
-              >
-                <Globe class="h-3.5 w-3.5 text-slate-400" /> Open UI
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                v-if="service.dbPort != null"
-                :class="menuItemClass"
-                @select="connService = service"
-              >
-                <Database class="h-3.5 w-3.5 text-slate-400" /> Connection info
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                v-if="service.dataVolumes?.length"
-                :class="menuItemClass"
-                @select="snapshotsService = service"
-              >
-                <Archive class="h-3.5 w-3.5 text-slate-400" /> Data snapshots
-              </DropdownMenuItem>
-              <DropdownMenuSeparator
-                v-if="service.uiUrl || service.dbPort != null || service.dataVolumes?.length"
-                :class="menuSeparatorClass"
-              />
-              <DropdownMenuItem
-                :class="menuItemClass"
-                :disabled="service.containerId == null"
-                @select="store.openLogs(project.id, service.name)"
-              >
-                <ScrollText class="h-3.5 w-3.5 text-slate-400" /> Logs
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                :class="menuItemClass"
-                :disabled="service.containerId == null || store.readOnly"
-                @select="store.captureServiceLogs(project.id, service.name)"
-              >
-                <Camera class="h-3.5 w-3.5 text-slate-400" /> Capture logs
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                :class="menuItemClass"
-                :disabled="service.state !== 'running' || store.readOnly"
-                @select="
-                  store.run({ type: 'shellIntoContainer', id: project.id, service: service.name })
-                "
-              >
-                <SquareTerminal class="h-3.5 w-3.5 text-slate-400" /> Shell
-              </DropdownMenuItem>
-              <DropdownMenuSeparator :class="menuSeparatorClass" />
-              <DropdownMenuItem
-                v-if="service.state !== 'running'"
-                :class="menuItemClass"
-                :disabled="locked"
-                @select="serviceVerb(service.name, 'start', 'startService')"
-              >
-                <Play class="h-3.5 w-3.5 text-slate-400" /> Start
-              </DropdownMenuItem>
-              <template v-else>
-                <DropdownMenuItem
-                  :class="menuItemClass"
-                  :disabled="locked"
-                  @select="serviceVerb(service.name, 'restart', 'restartService')"
-                >
-                  <RotateCw class="h-3.5 w-3.5 text-slate-400" /> Restart
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  :class="menuItemClass"
-                  :disabled="locked"
-                  @select="serviceVerb(service.name, 'stop', 'stopService')"
-                >
-                  <CircleStop class="h-3.5 w-3.5 text-red-600 dark:text-red-400" /> Stop
-                </DropdownMenuItem>
-              </template>
-              <DropdownMenuItem
-                v-if="service.orphaned"
-                :class="menuItemClass"
-                :disabled="locked"
-                @select="
-                  store.runLifecycle(project.id, `remove ${service.name}`, {
-                    type: 'removeOrphanContainer',
-                    id: project.id,
-                    service: service.name,
-                  })
-                "
-              >
-                <Trash2 class="h-3.5 w-3.5 text-slate-400" /> Remove container
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenuPortal>
-        </DropdownMenuRoot>
-        <Chip
-          dashed
-          tip="Add or remove a service (Redis, Mailpit, a database, …), or change an installed one's version — each as a previewed compose edit."
-          :disabled="locked"
-          @click="catalogOpen = true"
-        >
-          <Plus class="h-3 w-3" /> Add
-        </Chip>
-      </div>
-    </div>
-
-    <!-- The Sail PHP runtime, same chip pattern as services: the chip opens
-         a menu of the other vendored series, and a switch runs context +
-         image tag + no-cache rebuild + recreate as one confirmed operation. -->
-    <div v-if="project.php" class="mt-3">
-      <div class="flex items-center gap-1.5">
-        <p :class="rowLabelClass">Runtimes</p>
-        <Hint
-          text="What the app container is built from: the Sail PHP runtime and the Node it installs. Picking another version rewrites the compose file, rebuilds without cache, recreates the container, and verifies the switch inside it — the steps that go wrong when done by hand."
-        />
-      </div>
-      <div class="mt-1.5 flex flex-wrap gap-2">
-        <DropdownMenuRoot>
-          <DropdownMenuTrigger as-child>
-            <Chip>
-              PHP {{ project.php.current }}
-              <ChevronDown class="h-3 w-3 text-slate-400" />
-            </Chip>
-          </DropdownMenuTrigger>
-          <DropdownMenuPortal>
-            <DropdownMenuContent :class="menuContentClass" :side-offset="4" align="start">
-              <template v-if="phpChoices.length > 0 && !store.readOnly && !opRunning">
-                <DropdownMenuItem
-                  v-for="s in phpChoices"
-                  :key="s"
-                  :class="menuItemClass"
-                  @select="pendingPhp = s"
-                >
-                  Switch to PHP {{ s }}
-                </DropdownMenuItem>
-                <DropdownMenuSeparator :class="menuSeparatorClass" />
-              </template>
-              <DropdownMenuItem :class="menuItemClass" @select="extOpen = true">
-                <Puzzle class="h-3.5 w-3.5 text-slate-400" /> Extensions
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenuPortal>
-        </DropdownMenuRoot>
-        <template v-if="project.php.node">
-          <DropdownMenuRoot v-if="nodeChoices.length > 0 && !store.readOnly && !opRunning">
-            <DropdownMenuTrigger as-child>
-              <Chip>
-                Node {{ project.php.node }}
-                <ChevronDown class="h-3 w-3 text-slate-400" />
-              </Chip>
-            </DropdownMenuTrigger>
-            <DropdownMenuPortal>
-              <DropdownMenuContent :class="menuContentClass" :side-offset="4" align="start">
-                <DropdownMenuItem
-                  v-for="m in nodeChoices"
-                  :key="m"
-                  :class="menuItemClass"
-                  @select="pendingNode = m"
-                >
-                  Switch to Node {{ m }}
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenuPortal>
-          </DropdownMenuRoot>
-          <Chip
-            v-else
-            :interactive="false"
-            :tip="
-              runtimeLockReason(
-                nodeChoices.length,
-                'Node inside the app container, pinned by the Sail runtime — this build shape cannot take an override.',
-              )
+          <template
+            v-if="
+              project.status !== 'stopped' ||
+              project.hostApp?.port ||
+              (project.hostApp && project.services.some((s) => s.state === 'running'))
             "
           >
-            Node {{ project.php.node }}
-          </Chip>
+            <Tooltip text="Restart">
+              <Button
+                variant="outline"
+                size="icon"
+                aria-label="Restart"
+                @click="lifecycle('restart', 'restartProject')"
+              >
+                <RotateCw class="h-3.5 w-3.5" />
+              </Button>
+            </Tooltip>
+            <Tooltip text="Stop">
+              <Button
+                variant="outline"
+                size="icon"
+                aria-label="Stop"
+                @click="lifecycle('stop', 'stopProject')"
+              >
+                <CircleStop class="h-3.5 w-3.5 text-red-600 dark:text-red-400" />
+              </Button>
+            </Tooltip>
+          </template>
         </template>
-      </div>
-    </div>
-
-    <!-- Laravel app processes (Reverb/Horizon/…): in-container artisan
-         daemons, same chip+menu pattern as services. -->
-    <div v-if="processes.length > 0" class="mt-3">
-      <div class="flex items-center gap-1.5">
-        <p :class="rowLabelClass">Processes</p>
-        <Hint
-          text="Laravel daemons inside the app container. Green means running, amber means starting or stopping, and red means the last attempt failed. Processes started here restart when application code changes."
-        />
-      </div>
-      <div class="mt-1.5 flex flex-wrap gap-2">
-        <DropdownMenuRoot v-for="proc in processes" :key="proc.id">
+        <!-- The rarer verbs, each with what it really does: a rebuild can
+             run for half an hour, and removing never touches the files. -->
+        <DropdownMenuRoot v-if="!store.readOnly">
           <DropdownMenuTrigger as-child>
-            <Chip
-              :dot="
-                (proc.instances ?? 0) > 1 && processView(proc).dot
-                  ? 'bg-amber-500'
-                  : processView(proc).dot
-              "
-              :tip="`${processHints[proc.id] ?? proc.title} ${processView(proc).status}${(proc.instances ?? 0) > 1 ? ` — ${proc.instances} copies are running in the app container` : ''}${processView(proc).error ? `: ${processView(proc).error}` : ''}`"
-              :aria-label="`${proc.title}: ${processView(proc).status}${(proc.instances ?? 0) > 1 ? `, ${proc.instances} copies` : ''}`"
+            <Button variant="ghost" size="icon" aria-label="More actions">
+              <Ellipsis class="h-4 w-4" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuPortal>
+            <DropdownMenuContent :class="menuContentClass" :side-offset="4" align="end">
+              <DropdownMenuItem
+                v-if="!project.hostApp"
+                :class="menuItemClass"
+                class="items-start"
+                :disabled="opRunning || project.resolutionError != null"
+                @select="lifecycle('rebuild', 'rebuildProject')"
+              >
+                <Hammer class="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400" />
+                <span class="max-w-64">
+                  Rebuild
+                  <span class="block text-[11px] text-slate-400">
+                    Rebuild images, pull newer ones and recreate every container, for when the
+                    compose config changed underneath the project (e.g. after a git pull). A cold
+                    build can take half an hour; the logs panel shows what it is doing.
+                  </span>
+                </span>
+              </DropdownMenuItem>
+              <DropdownMenuSeparator v-if="!project.hostApp" :class="menuSeparatorClass" />
+              <DropdownMenuItem
+                :class="menuItemClass"
+                class="items-start"
+                :disabled="opRunning"
+                @select="store.run({ type: 'removeProject', id: project.id })"
+              >
+                <Trash2 class="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400" />
+                <span class="max-w-64">
+                  Remove from Mast
+                  <span class="block text-[11px] text-slate-400">
+                    Mast stops tracking it. The files stay untouched.
+                  </span>
+                </span>
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenuPortal>
+        </DropdownMenuRoot>
+      </div>
+    </header>
+
+    <div class="flex min-h-0 flex-1 flex-col overflow-y-auto @3xl:flex-row @3xl:overflow-hidden">
+      <!-- The outline. Hidden in a narrow window while something is open in
+           the inspector, which then has the width to itself. -->
+      <div
+        class="@container/outline min-w-0 space-y-3 px-5 py-3 @3xl:flex-1 @3xl:overflow-y-auto"
+        :class="inspecting ? 'hidden @3xl:block' : ''"
+        @keydown="onOutlineKeydown"
+      >
+        <!-- What needs you, first: the operation in hand, what could not be
+             resolved, and anything a click can fix. Each line is there only
+             while it is true. -->
+        <div
+          v-if="op && (opRunning || op.terminal === 'failed' || op.terminal === 'cancelled')"
+          class="rounded-lg px-3 py-2 text-xs"
+          :class="
+            op.terminal === 'failed'
+              ? 'bg-red-50 text-red-800 dark:bg-red-950/40 dark:text-red-200'
+              : 'bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-200'
+          "
+        >
+          <p class="flex items-start gap-2">
+            <Loader2 v-if="opRunning" class="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin" />
+            <TriangleAlert v-else class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span class="min-w-0">
+              <span class="font-medium">{{ op.label }}</span>
+              <template v-if="opRunning">
+                {{ op.cancelling ? "cancelling…" : "running…" }} {{ formatElapsed(elapsed) }}
+              </template>
+              <template v-else-if="op.terminal === 'cancelled'"> cancelled</template>
+              <template v-else> failed: {{ op.error }}</template>
+            </span>
+          </p>
+          <!-- One line, truncated: enough to tell a build that is working from
+               one that has stopped. The whole of it is in the logs panel. -->
+          <button
+            v-if="opRunning && lastLine"
+            type="button"
+            class="mt-1 block w-full truncate pl-5.5 text-left font-mono text-[11px] opacity-70 hover:opacity-100"
+            :title="lastLine"
+            @click="store.showOutput()"
+          >
+            {{ lastLine }}
+          </button>
+          <!-- A failure is only actionable if you can see what was run. Matched
+               fixes live in Diagnose, the one home for every repair. -->
+          <div
+            v-if="op.terminal === 'failed'"
+            class="mt-1.5 flex flex-wrap items-center gap-1 pl-4"
+          >
+            <Button
+              v-if="op.fixes.length > 0"
+              variant="outline"
+              size="sm"
+              @click="emit('diagnose')"
             >
-              <Loader2
-                v-if="processView(proc).pending"
-                class="h-3 w-3 shrink-0 animate-spin text-amber-500"
-              />
-              {{ proc.title }}
+              <Wrench class="h-3.5 w-3.5 text-amber-500" />
+              Fix available — open Diagnose
+            </Button>
+            <Button
+              v-if="op.id >= 0"
+              variant="ghost"
+              size="sm"
+              @click="store.showOperationCommand(op.id)"
+            >
+              <ScrollText class="h-3.5 w-3.5" />
+              Show the command that failed
+            </Button>
+          </div>
+        </div>
+
+        <p
+          v-if="project.resolutionError"
+          class="flex items-start gap-2 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:bg-amber-950/40 dark:text-amber-200"
+        >
+          <TriangleAlert class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          {{ project.resolutionError }}
+        </p>
+        <p
+          v-for="warning in project.warnings"
+          :key="warning"
+          class="flex items-start gap-2 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:bg-amber-950/40 dark:text-amber-200"
+        >
+          <TriangleAlert class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          {{ warning }}
+        </p>
+        <Advisories :project="project" />
+
+        <!-- The containers this project is made of. A row opens a service in
+             the inspector: connection details, logs, shell, lifecycle. -->
+        <OutlineSection
+          v-if="!hostOnly"
+          id="services"
+          title="Services"
+          :summary="servicesSummary"
+          hint="The containers this project is made of, coloured by live state: green running, amber starting, red unhealthy. Select one for its connection details, logs, a shell and its start/stop/restart."
+        >
+          <template #actions>
+            <span class="hidden pr-6 text-[11px] text-slate-400 @xl/outline:block">
+              port · cpu · memory
+            </span>
+          </template>
+          <OutlineRow
+            v-for="service in project.services"
+            :key="service.name"
+            :name="service.name"
+            :sub="serviceSummary(service)"
+            :selected="isInspected('service', service.name)"
+            @select="inspect('service', service.name)"
+          >
+            <template #icon><component :is="serviceIcon(service)" class="h-3.5 w-3.5" /></template>
+            <template #badges>
+              <TriangleAlert v-if="service.orphaned" class="h-3 w-3 shrink-0 text-amber-500" />
+            </template>
+            <template #meta>
+              <span
+                class="hidden shrink-0 items-center gap-3 font-mono text-[11px] text-slate-500 tabular-nums @xl/outline:flex dark:text-slate-400"
+              >
+                <span class="w-12 text-right">{{
+                  service.dbPort != null ? `:${service.dbPort}` : ""
+                }}</span>
+                <span class="w-10 text-right">{{
+                  serviceUsage(service.name)
+                    ? formatCores(serviceUsage(service.name)!.cpuCores)
+                    : ""
+                }}</span>
+                <span class="w-16 text-right">{{
+                  serviceUsage(service.name)
+                    ? formatBytes(serviceUsage(service.name)!.memoryBytes)
+                    : ""
+                }}</span>
+              </span>
+            </template>
+            <template v-if="projectUp && service.state !== 'running' && !service.orphaned" #actions>
+              <Button
+                variant="outline"
+                size="sm"
+                :disabled="locked"
+                @click="serviceVerb(service.name, 'start', 'startService')"
+              >
+                <Play class="h-3 w-3" /> Start
+              </Button>
+            </template>
+            <template #status>
+              <span class="h-2 w-2 rounded-full" :class="serviceDot(service)" />
+            </template>
+          </OutlineRow>
+          <Tooltip
+            text="Add or remove a service (Redis, Mailpit, a database, …), or change an installed one's version — each as a previewed compose edit."
+          >
+            <button
+              type="button"
+              class="mt-0.5 flex w-full items-center gap-3 rounded-lg px-2.5 py-1.5 text-left text-xs text-slate-500 hover:bg-slate-100/60 hover:text-slate-800 focus-visible:outline-2 focus-visible:outline-slate-400 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800/50 dark:hover:text-slate-200"
+              :disabled="locked"
+              @click="catalogOpen = true"
+            >
+              <span class="flex h-7 w-7 items-center justify-center"
+                ><Plus class="h-3.5 w-3.5"
+              /></span>
+              Add service
+            </button>
+          </Tooltip>
+        </OutlineSection>
+
+        <OutlineSection
+          v-if="nativeLabel(project.framework)"
+          id="host-app"
+          title="Host application"
+          :summary="
+            project.hostApp
+              ? [project.hostApp.phase, project.hostApp.port ? `:${project.hostApp.port}` : '']
+                  .filter(Boolean)
+                  .join(' · ')
+              : 'runs in Compose'
+          "
+        >
+          <HostAppControls :project="project" :locked="locked" class="px-2.5" />
+        </OutlineSection>
+
+        <!-- Laravel daemons (Reverb/Horizon/…) in the app container, or the
+             host app's workers. -->
+        <OutlineSection
+          v-if="processes.length > 0"
+          id="processes"
+          title="Processes"
+          :summary="processesSummary"
+          :hint="
+            project.hostApp
+              ? 'Workers and Vite on this machine. They restart with the server after code changes and pause when it sleeps.'
+              : 'Laravel daemons inside the app container. Green means running, amber starting or stopping, red that the last attempt failed. Processes started here restart when application code changes.'
+          "
+        >
+          <OutlineRow
+            v-for="proc in processes"
+            :key="proc.id"
+            :name="proc.title"
+            :selected="isInspected('process', proc.id)"
+            @select="inspect('process', proc.id)"
+          >
+            <template #icon><component :is="processIcon(proc.id)" class="h-3.5 w-3.5" /></template>
+            <template #badges>
               <span
                 v-if="(proc.instances ?? 0) > 1"
                 class="text-[10px] font-medium text-amber-600 dark:text-amber-400"
               >
                 ×{{ proc.instances }}
               </span>
-              <ChevronDown class="h-3 w-3 text-slate-400" />
-            </Chip>
-          </DropdownMenuTrigger>
-          <DropdownMenuPortal>
-            <DropdownMenuContent :class="menuContentClass" :side-offset="4" align="start">
-              <DropdownMenuItem
-                v-if="!processView(proc).active"
-                :class="menuItemClass"
-                :disabled="locked || !tinkerReady"
-                @select="processVerb(proc.id, proc.title, 'startProcess')"
-              >
-                <Play class="h-3.5 w-3.5 text-slate-400" /> Start{{
-                  !tinkerReady ? " (start the project first)" : ""
-                }}
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                v-else
-                :class="menuItemClass"
-                :disabled="locked || processView(proc).status === 'stopping'"
-                @select="processVerb(proc.id, proc.title, 'stopProcess')"
-              >
-                <CircleStop class="h-3.5 w-3.5 text-red-600 dark:text-red-400" />
-                {{ processView(proc).status === "stopping" ? "Stopping…" : "Stop" }}
-              </DropdownMenuItem>
-              <p
-                v-if="processView(proc).error"
-                class="max-w-72 px-2 py-1.5 text-xs text-red-700 dark:text-red-300"
-              >
+            </template>
+            <template #sub>
+              <span v-if="processView(proc).error" class="text-red-600 dark:text-red-400">
                 {{ processView(proc).error }}
-              </p>
-              <template v-if="processView(proc).operation">
-                <DropdownMenuSeparator :class="menuSeparatorClass" />
-                <DropdownMenuItem
-                  :class="menuItemClass"
-                  @select="
-                    store.setLogsOpen(true);
-                    store.logsTab = 'output';
-                  "
+              </span>
+              <template v-else>
+                {{ processView(proc).status
+                }}<template v-if="!project.hostApp && processHints[proc.id]">
+                  · {{ processHints[proc.id] }}</template
                 >
-                  <ScrollText class="h-3.5 w-3.5 text-slate-400" /> View output
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  v-if="processView(proc).error && processView(proc).operation!.id >= 0"
-                  :class="menuItemClass"
-                  @select="store.showOperationCommand(processView(proc).operation!.id)"
-                >
-                  <ScrollText class="h-3.5 w-3.5 text-slate-400" /> Show the command that failed
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  v-if="processView(proc).error && processView(proc).operation!.fixes.length"
-                  :class="menuItemClass"
-                  @select="emit('diagnose')"
-                >
-                  <Wrench class="h-3.5 w-3.5 text-amber-500" /> Fix available — open Diagnose
-                </DropdownMenuItem>
               </template>
-            </DropdownMenuContent>
-          </DropdownMenuPortal>
-        </DropdownMenuRoot>
-      </div>
-    </div>
-
-    <!-- User-defined commands (host, cwd = project dir), same chip pattern. -->
-    <div class="mt-3">
-      <div class="flex items-center gap-1.5">
-        <p :class="rowLabelClass">Commands</p>
-        <Hint
-          text="Your own commands, run on your machine in the project directory — e.g. `sail npm run dev` or `sail artisan tinker`. `auto` runs a command whenever the project comes up. Commands from a committed mast.yml appear here too, marked `shared` — those are edited in the file, and a saved command of the same name overrides its shared twin. Output streams into the panel below while it runs."
-        />
-      </div>
-      <div class="mt-1.5 flex flex-wrap gap-2">
-        <DropdownMenuRoot v-for="cmd in commands" :key="cmd.name">
-          <DropdownMenuTrigger as-child>
-            <Chip
-              :dot="commandDot(cmd.name)"
-              :aria-busy="commandPending(cmd.name)"
-              :tip="
-                cmd.command +
-                (cmd.cwd ? ` · in ${cmd.cwd}` : '') +
-                (cmd.autoStart ? ' · runs automatically on start' : '') +
-                (cmd.autoRestart ? ' · restarts if it dies' : '') +
-                (cmd.restartWhenChanged?.length
-                  ? ` · restarts when ${cmd.restartWhenChanged.join(' ')} change`
-                  : '') +
-                (cmd.fromManifest ? ' · shared via mast.yml' : '') +
-                (commandDomain(cmd.name) ? ` · https://${commandDomain(cmd.name)!.domain}` : '') +
-                (commandElsewhere(cmd.name) ? ' · running, started outside this window' : '')
-              "
+            </template>
+            <template
+              v-if="processView(proc).pending || (!processView(proc).active && projectUp)"
+              #actions
             >
               <Loader2
-                v-if="commandPending(cmd.name)"
-                class="h-3 w-3 animate-spin text-amber-500"
+                v-if="processView(proc).pending"
+                class="h-3.5 w-3.5 animate-spin text-amber-500"
               />
-              {{ cmd.name }}
-              <Lock v-if="commandDomain(cmd.name)" class="h-3 w-3 text-emerald-500" />
-              <span v-if="cmd.autoStart" class="text-[10px] text-slate-400">auto</span>
-              <span v-if="cmd.fromManifest" class="text-[10px] text-slate-400">shared</span>
-              <ChevronDown class="h-3 w-3 text-slate-400" />
-            </Chip>
-          </DropdownMenuTrigger>
-          <DropdownMenuPortal>
-            <DropdownMenuContent :class="menuContentClass" :side-offset="4" align="start">
-              <!-- The line that will actually be run. A chip shows a name the
-                   user chose; when a command misbehaves, the question is
-                   always what it expands to, and a tooltip you have to hunt
-                   for is the wrong place to answer it. -->
-              <div class="max-w-72 px-2 py-1.5">
-                <p class="font-mono text-[11px] break-all text-slate-600 dark:text-slate-300">
-                  {{ cmd.command }}
-                </p>
-                <p class="mt-0.5 text-[10px] text-slate-400">
-                  in {{ cmd.cwd || "the project directory" }}
-                  <template v-if="cmd.autoStart">
-                    · auto<template v-if="cmd.after">, after {{ cmd.after }}</template>
-                  </template>
-                  <template v-if="cmd.autoRestart"> · restarts if it dies</template>
-                  <template v-if="cmd.restartWhenChanged?.length">
-                    · restarts when {{ cmd.restartWhenChanged.join(" ") }} change
-                  </template>
-                </p>
-              </div>
-              <DropdownMenuSeparator :class="menuSeparatorClass" />
-              <DropdownMenuItem
-                v-if="commandDomain(cmd.name)"
-                :class="menuItemClass"
-                @select="
-                  store.run({ type: 'openUrl', url: `https://${commandDomain(cmd.name)!.domain}` })
-                "
-              >
-                <Globe class="h-3.5 w-3.5 text-slate-400" /> Open https://{{
-                  commandDomain(cmd.name)!.domain
-                }}
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                v-if="!commandRunning(cmd.name)"
-                :class="menuItemClass"
-                :disabled="locked || commandPending(cmd.name)"
-                @select="runCommand(cmd)"
-              >
-                <Play class="h-3.5 w-3.5 text-slate-400" /> Run
-              </DropdownMenuItem>
-              <DropdownMenuItem
+              <Button
                 v-else
-                :class="menuItemClass"
-                :disabled="
-                  store.readOnly ||
-                  commandOp(cmd.name)?.cancelling ||
-                  commandOp(cmd.name)?.restarting ||
-                  commandPending(cmd.name)
+                variant="outline"
+                size="sm"
+                :disabled="locked || !tinkerReady"
+                @click="processVerb(proc.id, proc.title, 'startProcess')"
+              >
+                <Play class="h-3 w-3" /> Start
+              </Button>
+            </template>
+            <template #status>
+              <span
+                class="h-2 w-2 rounded-full"
+                :class="
+                  processView(proc).error
+                    ? 'bg-red-500'
+                    : (proc.instances ?? 0) > 1
+                      ? 'bg-amber-500'
+                      : (processView(proc).dot ?? 'bg-transparent')
                 "
-                @select="stopCommand(cmd)"
-              >
-                <CircleStop class="h-3.5 w-3.5 text-red-600 dark:text-red-400" />
-                {{
-                  commandOp(cmd.name)?.cancelling ||
-                  store.stoppingCommands[commandKey(project.id, cmd.name)]
-                    ? "Stopping…"
-                    : "Stop"
-                }}
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                :class="menuItemClass"
-                :disabled="locked || commandPending(cmd.name)"
-                @select="restartCommand(cmd)"
-              >
-                <RotateCw class="h-3.5 w-3.5 text-slate-400" />
-                {{ commandOp(cmd.name)?.restarting ? "Restarting…" : "Restart" }}
-              </DropdownMenuItem>
-              <DropdownMenuSeparator :class="menuSeparatorClass" />
-              <!-- A domain is this machine's, not the command's definition,
-                   so a mast.yml command can have one too. -->
-              <DropdownMenuItem
-                v-if="isHostCommand(cmd)"
-                :class="menuItemClass"
-                @select="openHttps(cmd.name)"
-              >
-                <Lock class="h-3.5 w-3.5 text-slate-400" /> HTTPS…
-              </DropdownMenuItem>
-              <!-- A shared command's definition lives in the repo's mast.yml;
-                   the file is where it is edited, and a saved command of the
-                   same name is how one person overrides it locally. -->
-              <DropdownMenuItem
-                v-if="cmd.fromManifest"
-                :class="menuItemClass"
-                @select="store.run({ type: 'openProjectFile', id: project.id, file: 'mast.yml' })"
-              >
-                <Pencil class="h-3.5 w-3.5 text-slate-400" /> Edit in mast.yml
-              </DropdownMenuItem>
-              <template v-else>
-                <!-- Not while it runs: the live process would keep the old line
-                     either way, and a rename would strand its output under a
-                     key nothing is listening to any more. -->
-                <DropdownMenuItem
-                  :class="menuItemClass"
-                  :disabled="locked || commandRunning(cmd.name) || commandPending(cmd.name)"
-                  @select="openCommandDialog(cmd)"
-                >
-                  <Pencil class="h-3.5 w-3.5 text-slate-400" /> Edit
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  :class="menuItemClass"
-                  :disabled="locked"
-                  @select="
-                    saveCommands(
-                      commands.map((c) =>
-                        c.name === cmd.name ? { ...c, autoStart: !c.autoStart } : c,
-                      ),
-                    )
-                  "
-                >
-                  {{ cmd.autoStart ? "Disable auto-start" : "Enable auto-start" }}
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  :class="menuItemClass"
-                  :disabled="locked || commandRunning(cmd.name) || commandPending(cmd.name)"
-                  @select="saveCommands(commands.filter((c) => c.name !== cmd.name))"
-                >
-                  <Trash2 class="h-3.5 w-3.5 text-slate-400" /> Delete
-                </DropdownMenuItem>
-              </template>
-            </DropdownMenuContent>
-          </DropdownMenuPortal>
-        </DropdownMenuRoot>
-        <Chip dashed :disabled="locked" @click="openCommandDialog()">
-          <Plus class="h-3 w-3" /> Add
-        </Chip>
-        <!-- Only while everything is still machine-local: once a mast.yml
-             exists, the file itself is where sharing happens. -->
-        <Chip
-          v-if="commands.length > 0 && !hasManifestCommands"
-          dashed
-          :disabled="locked"
-          tip="Move these commands into a mast.yml committed with the repo, so teammates get them on import."
-          @click="exportOpen = true"
+              />
+            </template>
+          </OutlineRow>
+        </OutlineSection>
+
+        <ContainerRuns :project="project" class="px-2.5" />
+
+        <!-- The user's own commands (host, cwd = project dir). -->
+        <OutlineSection
+          id="commands"
+          :title="hostOnly ? 'Host commands' : 'Commands'"
+          :summary="commandsSummary"
+          :hint="
+            hostOnly
+              ? 'Run Cargo, Go, LaraNative, and other tools from this project folder. Select one for what it runs and its output.'
+              : 'Your own commands, run on your machine in the project directory — e.g. `sail npm run dev`. `auto` runs a command whenever the project comes up. Commands from a committed mast.yml are marked `shared` and edited in the file; a saved command of the same name overrides its shared twin.'
+          "
         >
-          <Share2 class="h-3 w-3" /> Share
-        </Chip>
-      </div>
-    </div>
-
-    <ContainerRuns :project="project" />
-
-    <div v-if="agentWork" class="mt-3">
-      <div class="flex items-center gap-1.5">
-        <p :class="rowLabelClass">Agents</p>
-        <Hint
-          text="Coding agents working in this project, what they have running on this machine and what they left running after their session ended, and the git worktrees they work in. Clean up lists every leftover here, the app container's included, with what nothing is using already ticked."
-        />
-        <div class="ml-auto flex gap-1">
-          <Button
-            variant="ghost"
-            size="sm"
-            :disabled="store.readOnly || !agentCleanable"
-            @click="agentCleanupOpen = true"
+          <OutlineRow
+            v-for="cmd in commands"
+            :key="cmd.name"
+            :name="cmd.name"
+            :selected="isInspected('command', cmd.name)"
+            @select="inspect('command', cmd.name)"
           >
-            <Brush class="h-3.5 w-3.5" /> Clean up…
-          </Button>
-          <Button variant="ghost" size="sm" @click="store.selection = { kind: 'agents' }">
-            <Bot class="h-3.5 w-3.5" /> All agents
-          </Button>
-        </div>
+            <template #icon><Terminal class="h-3.5 w-3.5" /></template>
+            <template #badges>
+              <Lock v-if="commandDomain(cmd.name)" class="h-3 w-3 shrink-0 text-emerald-500" />
+              <span v-if="cmd.autoStart" class="text-[10px] font-normal text-slate-400">auto</span>
+              <span v-if="cmd.fromManifest" class="text-[10px] font-normal text-slate-400">
+                shared
+              </span>
+            </template>
+            <template #sub>
+              <span class="font-mono">{{ cmd.command }}</span>
+            </template>
+            <template #actions>
+              <Loader2
+                v-if="commandPending(cmd.name)"
+                class="h-3.5 w-3.5 animate-spin text-amber-500"
+              />
+              <Button
+                v-else-if="commandRunning(cmd.name)"
+                variant="ghost"
+                size="sm"
+                :disabled="store.readOnly"
+                @click="stopCommand(cmd)"
+              >
+                <CircleStop class="h-3 w-3 text-red-600 dark:text-red-400" /> Stop
+              </Button>
+              <Button v-else variant="ghost" size="sm" :disabled="locked" @click="runCommand(cmd)">
+                <Play class="h-3 w-3" /> Run
+              </Button>
+            </template>
+            <template #status>
+              <span
+                class="h-2 w-2 rounded-full"
+                :class="commandDot(cmd.name) ?? 'bg-transparent'"
+              />
+            </template>
+          </OutlineRow>
+          <div class="mt-0.5 flex flex-wrap gap-1 px-1">
+            <Button variant="ghost" size="sm" :disabled="locked" @click="openCommandDialog()">
+              <Plus class="h-3.5 w-3.5" /> Add command
+            </Button>
+            <!-- Only while everything is still machine-local: once a mast.yml
+                 exists, the file itself is where sharing happens. -->
+            <Tooltip
+              v-if="commands.length > 0 && !hasManifestCommands"
+              text="Move these commands into a mast.yml committed with the repo, so teammates get them on import."
+            >
+              <Button variant="ghost" size="sm" :disabled="locked" @click="exportOpen = true">
+                <Share2 class="h-3.5 w-3.5" /> Share via mast.yml
+              </Button>
+            </Tooltip>
+          </div>
+        </OutlineSection>
+
+        <!-- How the project is set up, one row each: what it is now, and a
+             click to change it. -->
+        <OutlineSection id="config" title="Configuration" :summary="configSummary" default-folded>
+          <OutlineRow
+            name="Environment"
+            sub=".env with validation, secret masking and the .env.example diff"
+            @select="showEnv = true"
+          >
+            <template #icon><FileCog class="h-3.5 w-3.5" /></template>
+          </OutlineRow>
+          <OutlineRow
+            name="HTTPS & domains"
+            :sub="
+              servedDomains.length > 0
+                ? servedDomains.map((d) => `https://${d}`).join(' · ')
+                : 'Serve the app and its dev servers at trusted https://….test addresses'
+            "
+            @select="openHttps()"
+          >
+            <template #icon><Lock class="h-3.5 w-3.5" /></template>
+            <template #status>
+              <span v-if="servedDomains.length > 0" class="h-2 w-2 rounded-full bg-emerald-500" />
+            </template>
+          </OutlineRow>
+          <OutlineRow
+            v-if="!project.hostApp"
+            name="Share"
+            :sub="
+              sharing
+                ? (project.shareUrl ?? 'Starting the tunnel…')
+                : 'Publish the running app at a temporary public URL (sail share)'
+            "
+            @select="shareOpen = true"
+          >
+            <template #icon><Share2 class="h-3.5 w-3.5" /></template>
+            <template #status>
+              <span v-if="sharing" class="h-2 w-2 rounded-full bg-emerald-500" />
+            </template>
+          </OutlineRow>
+          <!-- The Sail runtime: another version rewrites the compose file,
+               rebuilds without cache, recreates the container and verifies
+               the switch inside it, as one confirmed operation. -->
+          <template v-if="project.php">
+            <DropdownMenuRoot>
+              <DropdownMenuTrigger as-child>
+                <OutlineRow
+                  :name="`PHP ${project.php.current}`"
+                  :sub="`The ${project.php.service} runtime · switch version or manage extensions`"
+                >
+                  <template #icon><Server class="h-3.5 w-3.5" /></template>
+                  <template #status><ChevronDown class="h-3 w-3 text-slate-400" /></template>
+                </OutlineRow>
+              </DropdownMenuTrigger>
+              <DropdownMenuPortal>
+                <DropdownMenuContent :class="menuContentClass" :side-offset="4" align="start">
+                  <template v-if="phpChoices.length > 0 && !store.readOnly && !opRunning">
+                    <DropdownMenuItem
+                      v-for="choice in phpChoices"
+                      :key="choice"
+                      :class="menuItemClass"
+                      @select="pendingPhp = choice"
+                    >
+                      Switch to PHP {{ choice }}
+                    </DropdownMenuItem>
+                    <DropdownMenuSeparator :class="menuSeparatorClass" />
+                  </template>
+                  <DropdownMenuItem :class="menuItemClass" @select="extOpen = true">
+                    <Puzzle class="h-3.5 w-3.5 text-slate-400" /> Extensions and limits
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenuPortal>
+            </DropdownMenuRoot>
+            <template v-if="project.php.node">
+              <DropdownMenuRoot v-if="nodeChoices.length > 0 && !store.readOnly && !opRunning">
+                <DropdownMenuTrigger as-child>
+                  <OutlineRow
+                    :name="`Node ${project.php.node}`"
+                    sub="Installed in the app container · switch version"
+                  >
+                    <template #icon><Box class="h-3.5 w-3.5" /></template>
+                    <template #status><ChevronDown class="h-3 w-3 text-slate-400" /></template>
+                  </OutlineRow>
+                </DropdownMenuTrigger>
+                <DropdownMenuPortal>
+                  <DropdownMenuContent :class="menuContentClass" :side-offset="4" align="start">
+                    <DropdownMenuItem
+                      v-for="m in nodeChoices"
+                      :key="m"
+                      :class="menuItemClass"
+                      @select="pendingNode = m"
+                    >
+                      Switch to Node {{ m }}
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenuPortal>
+              </DropdownMenuRoot>
+              <OutlineRow
+                v-else
+                :name="`Node ${project.php.node}`"
+                :sub="
+                  runtimeLockReason(
+                    nodeChoices.length,
+                    'Pinned by the Sail runtime — this build shape cannot take an override.',
+                  )
+                "
+              >
+                <template #icon><Box class="h-3.5 w-3.5" /></template>
+              </OutlineRow>
+            </template>
+          </template>
+        </OutlineSection>
+
+        <OutlineSection
+          v-if="agentWork"
+          id="agents"
+          title="Agents & worktrees"
+          :summary="agentsSummary"
+          hint="Coding agents working in this project, what they have running on this machine and what they left running after their session ended, and the git worktrees they work in. Clean up lists every leftover, with what nothing is using already ticked."
+          default-folded
+        >
+          <template #actions>
+            <Button
+              variant="ghost"
+              size="sm"
+              :disabled="store.readOnly || !agentCleanable"
+              @click="agentCleanupOpen = true"
+            >
+              <Brush class="h-3.5 w-3.5" /> Clean up…
+            </Button>
+            <Button variant="ghost" size="sm" @click="store.selection = { kind: 'agents' }">
+              <Bot class="h-3.5 w-3.5" /> All agents
+            </Button>
+          </template>
+          <ProjectAgents :project="project" :container-runs="false" class="px-2.5" />
+        </OutlineSection>
+        <AgentsCleanupDialog v-model:open="agentCleanupOpen" :project="project.id" />
       </div>
-      <ProjectAgents :project="project" :container-runs="false" class="mt-1" />
-      <AgentsCleanupDialog v-model:open="agentCleanupOpen" :project="project.id" />
+
+      <!-- The inspector: the selected row, or the project as a whole. -->
+      <aside
+        class="shrink-0 space-y-4 border-t border-slate-200 bg-slate-50/70 p-4 text-xs @3xl:w-80 @3xl:overflow-y-auto @3xl:border-t-0 @3xl:border-l dark:border-slate-800 dark:bg-slate-900/40"
+      >
+        <button
+          v-if="inspecting"
+          type="button"
+          class="flex items-center gap-1 text-slate-500 hover:text-slate-800 @3xl:hidden dark:text-slate-400 dark:hover:text-slate-200"
+          @click="inspected = null"
+        >
+          <ArrowLeft class="h-3.5 w-3.5" /> Back to {{ project.name }}
+        </button>
+
+        <!-- A service: what it is, how to reach it, and what you can do to it. -->
+        <template v-if="inspectedService">
+          <div class="flex items-start gap-2.5">
+            <span
+              class="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-white text-slate-500 shadow-xs dark:bg-slate-800 dark:text-slate-300"
+            >
+              <component :is="serviceIcon(inspectedService)" class="h-4 w-4" />
+            </span>
+            <div class="min-w-0 flex-1">
+              <p class="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
+                {{ inspectedService.name }}
+              </p>
+              <p class="flex items-center gap-1.5 text-slate-500 dark:text-slate-400">
+                <span class="h-1.5 w-1.5 rounded-full" :class="serviceDot(inspectedService)" />
+                {{ serviceSummary(inspectedService) }}
+              </p>
+            </div>
+            <button
+              type="button"
+              :class="iconButtonClass"
+              aria-label="Close"
+              @click="inspected = null"
+            >
+              <X class="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          <p
+            v-if="inspectedService.orphaned"
+            class="rounded-md bg-amber-50 px-2.5 py-2 text-amber-800 dark:bg-amber-950/40 dark:text-amber-200"
+          >
+            Leftover container from an earlier compose config — stop or remove it here, or Rebuild
+            the project to replace the whole set.
+          </p>
+
+          <!-- Everything a database GUI asks for, with the host-vs-container
+               caveat, because pointing .env at 127.0.0.1 is the classic
+               follow-up mistake. -->
+          <div v-if="inspectedService.dbPort != null" class="space-y-2">
+            <p class="font-medium text-slate-500 dark:text-slate-400">Connection</p>
+            <p v-if="connRows == null" class="text-slate-400">Reading .env…</p>
+            <template v-else>
+              <div class="grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-3 gap-y-1">
+                <template v-for="row in connRows" :key="row.label">
+                  <span class="text-slate-500 dark:text-slate-400">{{ row.label }}</span>
+                  <span
+                    class="flex min-w-0 items-baseline gap-1 font-mono text-slate-900 dark:text-slate-100"
+                  >
+                    <span class="truncate">{{ row.mask ? "••••••••" : row.value }}</span>
+                    <Tooltip :text="`Copy the ${row.label.toLowerCase()}.`">
+                      <button
+                        :class="['shrink-0', iconButtonClass]"
+                        @click="copyConn(row.label, row.value)"
+                      >
+                        <Check v-if="connCopied === row.label" class="h-3 w-3 text-emerald-600" />
+                        <Copy v-else class="h-3 w-3" />
+                      </button>
+                    </Tooltip>
+                  </span>
+                </template>
+              </div>
+              <div
+                v-if="connUri"
+                class="flex items-center gap-1.5 rounded-md bg-white px-2 py-1.5 font-mono text-[11px] shadow-xs dark:bg-slate-950"
+              >
+                <span
+                  class="min-w-0 flex-1 truncate"
+                  :title="connUri.replace(/:[^/@:]*@/, ':••••@')"
+                >
+                  {{ connUri.replace(/:[^/@:]*@/, ":••••@") }}
+                </span>
+                <Tooltip text="Copy the URL (with the real password).">
+                  <button :class="['shrink-0', iconButtonClass]" @click="copyConn('URL', connUri)">
+                    <Check v-if="connCopied === 'URL'" class="h-3 w-3 text-emerald-600" />
+                    <Copy v-else class="h-3 w-3" />
+                  </button>
+                </Tooltip>
+              </div>
+              <Tooltip
+                v-if="connUri"
+                text="Hands the URL to whatever database client registered this scheme with your desktop."
+              >
+                <Button
+                  variant="outline"
+                  size="sm"
+                  class="w-full"
+                  @click="store.run({ type: 'openDbUrl', url: connUri })"
+                >
+                  <Database class="h-3.5 w-3.5" /> Open in database client
+                </Button>
+              </Tooltip>
+              <p class="text-[11px] text-slate-400">
+                For programs on this machine. Inside the containers the app keeps using the service
+                hostname — don't point <span class="font-mono">DB_HOST</span> at 127.0.0.1.
+              </p>
+            </template>
+          </div>
+
+          <div class="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5">
+            <template v-if="serviceUsage(inspectedService.name)">
+              <span class="text-slate-500 dark:text-slate-400">CPU</span>
+              <span class="flex items-center gap-2 font-mono">
+                {{ formatCores(serviceUsage(inspectedService.name)!.cpuCores) }} cores
+                <Sparkline
+                  :values="serviceCpuHistory(inspectedService.name)"
+                  :floor="SPARKLINE_FLOOR_CORES"
+                />
+              </span>
+              <span class="text-slate-500 dark:text-slate-400">Memory</span>
+              <span class="font-mono">
+                {{ formatBytes(serviceUsage(inspectedService.name)!.memoryBytes) }}
+              </span>
+            </template>
+            <template v-if="inspectedService.uiUrl">
+              <span class="text-slate-500 dark:text-slate-400">Web UI</span>
+              <span class="truncate font-mono">{{ inspectedService.uiUrl }}</span>
+            </template>
+            <template v-if="inspectedService.dataVolumes?.length">
+              <span class="text-slate-500 dark:text-slate-400">Volumes</span>
+              <span class="truncate font-mono">{{ inspectedService.dataVolumes.join(", ") }}</span>
+            </template>
+            <template v-if="inspectedService.containerId">
+              <span class="text-slate-500 dark:text-slate-400">Container</span>
+              <span class="truncate font-mono">{{
+                inspectedService.containerId.slice(0, 12)
+              }}</span>
+            </template>
+          </div>
+
+          <div class="grid grid-cols-2 gap-1.5">
+            <Button
+              v-if="inspectedService.uiUrl"
+              variant="outline"
+              size="sm"
+              :disabled="inspectedService.state !== 'running'"
+              @click="store.run({ type: 'openUrl', url: inspectedService.uiUrl })"
+            >
+              <Globe class="h-3.5 w-3.5" /> Open UI
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              :disabled="inspectedService.containerId == null"
+              @click="store.openLogs(project.id, inspectedService.name)"
+            >
+              <ScrollText class="h-3.5 w-3.5" /> Logs
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              :disabled="inspectedService.state !== 'running' || store.readOnly"
+              @click="
+                store.run({
+                  type: 'shellIntoContainer',
+                  id: project.id,
+                  service: inspectedService.name,
+                })
+              "
+            >
+              <SquareTerminal class="h-3.5 w-3.5" /> Shell
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              :disabled="inspectedService.containerId == null || store.readOnly"
+              @click="store.captureServiceLogs(project.id, inspectedService.name)"
+            >
+              <Camera class="h-3.5 w-3.5" /> Capture logs
+            </Button>
+            <Button
+              v-if="inspectedService.dataVolumes?.length"
+              variant="outline"
+              size="sm"
+              @click="snapshotsService = inspectedService"
+            >
+              <Archive class="h-3.5 w-3.5" /> Snapshots
+            </Button>
+            <Button
+              v-if="!project.hostApp && project.php?.service === inspectedService.name"
+              variant="outline"
+              size="sm"
+              @click="store.showAppLog()"
+            >
+              <ScrollText class="h-3.5 w-3.5" /> App log
+            </Button>
+            <Button
+              v-if="inspectedService.state !== 'running'"
+              variant="outline"
+              size="sm"
+              :disabled="locked"
+              @click="serviceVerb(inspectedService.name, 'start', 'startService')"
+            >
+              <Play class="h-3.5 w-3.5" /> Start
+            </Button>
+            <template v-else>
+              <Button
+                variant="outline"
+                size="sm"
+                :disabled="locked"
+                @click="serviceVerb(inspectedService.name, 'restart', 'restartService')"
+              >
+                <RotateCw class="h-3.5 w-3.5" /> Restart
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                :disabled="locked"
+                @click="serviceVerb(inspectedService.name, 'stop', 'stopService')"
+              >
+                <CircleStop class="h-3.5 w-3.5 text-red-600 dark:text-red-400" /> Stop
+              </Button>
+            </template>
+            <Button
+              v-if="inspectedService.orphaned"
+              variant="outline"
+              size="sm"
+              :disabled="locked"
+              @click="
+                store.runLifecycle(project.id, `remove ${inspectedService.name}`, {
+                  type: 'removeOrphanContainer',
+                  id: project.id,
+                  service: inspectedService.name,
+                })
+              "
+            >
+              <Trash2 class="h-3.5 w-3.5" /> Remove container
+            </Button>
+          </div>
+        </template>
+
+        <!-- A daemon: what it does, whether it runs, and why not. -->
+        <template v-else-if="inspectedProcess">
+          <div class="flex items-start gap-2.5">
+            <span
+              class="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-white text-slate-500 shadow-xs dark:bg-slate-800 dark:text-slate-300"
+            >
+              <component :is="processIcon(inspectedProcess.id)" class="h-4 w-4" />
+            </span>
+            <div class="min-w-0 flex-1">
+              <p class="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
+                {{ inspectedProcess.title }}
+              </p>
+              <p class="flex items-center gap-1.5 text-slate-500 dark:text-slate-400">
+                <Loader2
+                  v-if="processView(inspectedProcess).pending"
+                  class="h-3 w-3 animate-spin text-amber-500"
+                />
+                <span
+                  v-else
+                  class="h-1.5 w-1.5 rounded-full"
+                  :class="processView(inspectedProcess).dot ?? 'bg-slate-400'"
+                />
+                {{ processView(inspectedProcess).status }}
+              </p>
+            </div>
+            <button
+              type="button"
+              :class="iconButtonClass"
+              aria-label="Close"
+              @click="inspected = null"
+            >
+              <X class="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <p class="text-slate-600 dark:text-slate-300">
+            {{
+              project.hostApp
+                ? inspectedProcess.title
+                : (processHints[inspectedProcess.id] ?? inspectedProcess.title)
+            }}
+          </p>
+          <p
+            v-if="(inspectedProcess.instances ?? 0) > 1"
+            class="rounded-md bg-amber-50 px-2.5 py-2 text-amber-800 dark:bg-amber-950/40 dark:text-amber-200"
+          >
+            {{ inspectedProcess.instances }} copies are running in the app container. More than one
+            is almost always a leftover — two would both do the same work.
+          </p>
+          <p
+            v-if="processView(inspectedProcess).error"
+            class="rounded-md bg-red-50 px-2.5 py-2 text-red-800 dark:bg-red-950/40 dark:text-red-200"
+          >
+            {{ processView(inspectedProcess).error }}
+          </p>
+          <div class="grid grid-cols-2 gap-1.5">
+            <Button
+              v-if="!processView(inspectedProcess).active"
+              variant="outline"
+              size="sm"
+              :disabled="locked || !tinkerReady"
+              @click="processVerb(inspectedProcess.id, inspectedProcess.title, 'startProcess')"
+            >
+              <Play class="h-3.5 w-3.5" /> Start
+            </Button>
+            <Button
+              v-else
+              variant="outline"
+              size="sm"
+              :disabled="locked || processView(inspectedProcess).status === 'stopping'"
+              @click="processVerb(inspectedProcess.id, inspectedProcess.title, 'stopProcess')"
+            >
+              <CircleStop class="h-3.5 w-3.5 text-red-600 dark:text-red-400" />
+              {{ processView(inspectedProcess).status === "stopping" ? "Stopping…" : "Stop" }}
+            </Button>
+            <Button
+              v-if="processView(inspectedProcess).operation"
+              variant="outline"
+              size="sm"
+              @click="store.showOutput()"
+            >
+              <ScrollText class="h-3.5 w-3.5" /> Output
+            </Button>
+            <Button
+              v-if="
+                processView(inspectedProcess).error &&
+                processView(inspectedProcess).operation!.id >= 0
+              "
+              variant="outline"
+              size="sm"
+              class="col-span-2"
+              @click="store.showOperationCommand(processView(inspectedProcess).operation!.id)"
+            >
+              <ScrollText class="h-3.5 w-3.5" /> Show the command that failed
+            </Button>
+            <Button
+              v-if="
+                processView(inspectedProcess).error &&
+                processView(inspectedProcess).operation!.fixes.length
+              "
+              variant="outline"
+              size="sm"
+              class="col-span-2"
+              @click="emit('diagnose')"
+            >
+              <Wrench class="h-3.5 w-3.5 text-amber-500" /> Fix available — open Diagnose
+            </Button>
+          </div>
+          <p v-if="!tinkerReady && !processView(inspectedProcess).active" class="text-slate-400">
+            Start the project first — processes run inside its app container.
+          </p>
+          <div v-if="tail(processView(inspectedProcess).operation?.lines).length" class="space-y-1">
+            <p class="font-medium text-slate-500 dark:text-slate-400">Recent output</p>
+            <div
+              class="space-y-px rounded-md bg-white p-2 font-mono text-[11px] leading-snug shadow-xs dark:bg-slate-950"
+            >
+              <p
+                v-for="(line, i) in tail(processView(inspectedProcess).operation?.lines)"
+                :key="i"
+                class="break-all"
+                :class="line.stderr ? 'text-amber-700 dark:text-amber-400' : ''"
+              >
+                <AnsiText :text="line.line" />
+              </p>
+            </div>
+          </div>
+        </template>
+
+        <!-- A command: exactly what runs, where, how it restarts, and its
+             latest output. -->
+        <template v-else-if="inspectedCommand">
+          <div class="flex items-start gap-2.5">
+            <span
+              class="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-white text-slate-500 shadow-xs dark:bg-slate-800 dark:text-slate-300"
+            >
+              <Terminal class="h-4 w-4" />
+            </span>
+            <div class="min-w-0 flex-1">
+              <p class="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
+                {{ inspectedCommand.name }}
+              </p>
+              <p class="flex items-center gap-1.5 text-slate-500 dark:text-slate-400">
+                <Loader2
+                  v-if="commandPending(inspectedCommand.name)"
+                  class="h-3 w-3 animate-spin text-amber-500"
+                />
+                <span
+                  v-else
+                  class="h-1.5 w-1.5 rounded-full"
+                  :class="commandDot(inspectedCommand.name)"
+                />
+                {{
+                  commandRunning(inspectedCommand.name)
+                    ? commandElsewhere(inspectedCommand.name)
+                      ? "running, started outside this window"
+                      : "running"
+                    : commandOp(inspectedCommand.name)?.terminal === "failed"
+                      ? "failed"
+                      : "not running"
+                }}
+              </p>
+            </div>
+            <button
+              type="button"
+              :class="iconButtonClass"
+              aria-label="Close"
+              @click="inspected = null"
+            >
+              <X class="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <!-- The line that will actually be run. When a command misbehaves,
+               the question is always what it expands to. -->
+          <div class="rounded-md bg-white p-2 shadow-xs dark:bg-slate-950">
+            <p class="font-mono text-[11px] break-all text-slate-700 dark:text-slate-200">
+              {{ inspectedCommand.command }}
+            </p>
+            <p class="mt-1 text-[11px] text-slate-400">
+              in {{ inspectedCommand.cwd || "the project directory" }}
+            </p>
+          </div>
+          <ul class="space-y-0.5 text-slate-500 dark:text-slate-400">
+            <li v-if="inspectedCommand.autoStart">
+              Runs when the project starts<template v-if="inspectedCommand.after">
+                , after {{ inspectedCommand.after }}</template
+              >
+            </li>
+            <li v-if="inspectedCommand.readyWhen">
+              Up once it prints
+              <span class="font-mono">{{ inspectedCommand.readyWhen }}</span>
+            </li>
+            <li v-if="inspectedCommand.autoRestart">Restarts if it dies</li>
+            <li v-if="inspectedCommand.restartWhenChanged?.length">
+              Restarts when
+              <span class="font-mono">{{ inspectedCommand.restartWhenChanged.join(" ") }}</span>
+              change
+            </li>
+            <li v-if="inspectedCommand.fromManifest">Shared through the repo's mast.yml</li>
+            <li v-if="commandDomain(inspectedCommand.name)">
+              Served at https://{{ commandDomain(inspectedCommand.name)!.domain }}
+            </li>
+          </ul>
+          <div class="grid grid-cols-2 gap-1.5">
+            <Button
+              v-if="!commandRunning(inspectedCommand.name)"
+              variant="outline"
+              size="sm"
+              :disabled="locked || commandPending(inspectedCommand.name)"
+              @click="runCommand(inspectedCommand)"
+            >
+              <Play class="h-3.5 w-3.5" /> Run
+            </Button>
+            <Button
+              v-else
+              variant="outline"
+              size="sm"
+              :disabled="
+                store.readOnly ||
+                commandOp(inspectedCommand.name)?.cancelling ||
+                commandOp(inspectedCommand.name)?.restarting ||
+                commandPending(inspectedCommand.name)
+              "
+              @click="stopCommand(inspectedCommand)"
+            >
+              <CircleStop class="h-3.5 w-3.5 text-red-600 dark:text-red-400" />
+              {{
+                commandOp(inspectedCommand.name)?.cancelling ||
+                store.stoppingCommands[commandKey(project.id, inspectedCommand.name)]
+                  ? "Stopping…"
+                  : "Stop"
+              }}
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              :disabled="locked || commandPending(inspectedCommand.name)"
+              @click="restartCommand(inspectedCommand)"
+            >
+              <RotateCw class="h-3.5 w-3.5" />
+              {{ commandOp(inspectedCommand.name)?.restarting ? "Restarting…" : "Restart" }}
+            </Button>
+            <Button
+              v-if="commandDomain(inspectedCommand.name)"
+              variant="outline"
+              size="sm"
+              class="col-span-2"
+              @click="
+                store.run({
+                  type: 'openUrl',
+                  url: `https://${commandDomain(inspectedCommand.name)!.domain}`,
+                })
+              "
+            >
+              <Globe class="h-3.5 w-3.5" /> Open https://{{
+                commandDomain(inspectedCommand.name)!.domain
+              }}
+            </Button>
+            <!-- A domain is this machine's, not the command's definition, so a
+                 mast.yml command can have one too. -->
+            <Button
+              v-if="isHostCommand(inspectedCommand)"
+              variant="outline"
+              size="sm"
+              @click="openHttps(inspectedCommand.name)"
+            >
+              <Lock class="h-3.5 w-3.5" /> HTTPS…
+            </Button>
+            <Button
+              v-if="inspectedCommand.fromManifest"
+              variant="outline"
+              size="sm"
+              @click="store.run({ type: 'openProjectFile', id: project.id, file: 'mast.yml' })"
+            >
+              <Pencil class="h-3.5 w-3.5" /> Edit in mast.yml
+            </Button>
+            <template v-else>
+              <!-- Not while it runs: the live process would keep the old line
+                   either way, and a rename would strand its output under a key
+                   nothing is listening to any more. -->
+              <Button
+                variant="outline"
+                size="sm"
+                :disabled="
+                  locked ||
+                  commandRunning(inspectedCommand.name) ||
+                  commandPending(inspectedCommand.name)
+                "
+                @click="openCommandDialog(inspectedCommand)"
+              >
+                <Pencil class="h-3.5 w-3.5" /> Edit
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                :disabled="locked"
+                @click="
+                  saveCommands(
+                    commands.map((c) =>
+                      c.name === inspectedCommand!.name ? { ...c, autoStart: !c.autoStart } : c,
+                    ),
+                  )
+                "
+              >
+                {{ inspectedCommand.autoStart ? "Don't auto-start" : "Auto-start" }}
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                :disabled="
+                  locked ||
+                  commandRunning(inspectedCommand.name) ||
+                  commandPending(inspectedCommand.name)
+                "
+                @click="saveCommands(commands.filter((c) => c.name !== inspectedCommand!.name))"
+              >
+                <Trash2 class="h-3.5 w-3.5" /> Delete
+              </Button>
+            </template>
+          </div>
+          <div v-if="tail(commandOp(inspectedCommand.name)?.lines).length" class="space-y-1">
+            <p class="flex items-center font-medium text-slate-500 dark:text-slate-400">
+              Recent output
+              <button
+                type="button"
+                class="ml-auto font-normal hover:text-slate-800 hover:underline dark:hover:text-slate-200"
+                @click="store.showOutput()"
+              >
+                All output
+              </button>
+            </p>
+            <div
+              class="space-y-px rounded-md bg-white p-2 font-mono text-[11px] leading-snug shadow-xs dark:bg-slate-950"
+            >
+              <p
+                v-for="(line, i) in tail(commandOp(inspectedCommand.name)?.lines)"
+                :key="i"
+                class="break-all"
+                :class="line.stderr ? 'text-amber-700 dark:text-amber-400' : ''"
+              >
+                <AnsiText :text="line.line" />
+              </p>
+            </div>
+          </div>
+        </template>
+
+        <!-- Nothing selected: the project as a whole, in figures, then what
+             Mast last did to it. -->
+        <template v-else>
+          <p class="text-[11px] font-semibold tracking-wide text-slate-400 uppercase">Overview</p>
+          <div class="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-4 gap-y-2">
+            <template v-if="hostOnly && project.hostApp">
+              <span class="text-slate-500 dark:text-slate-400">Server</span>
+              <span>
+                <span class="capitalize">{{ project.hostApp.phase }}</span>
+                <span class="text-slate-400">
+                  ·
+                  {{
+                    project.hostApp.port ? `listening on :${project.hostApp.port}` : "not listening"
+                  }}
+                </span>
+              </span>
+            </template>
+            <template v-else>
+              <span class="text-slate-500 dark:text-slate-400">CPU</span>
+              <Tooltip
+                :text="
+                  usage
+                    ? `${formatCores(usage.cpuCores)} of this machine's ${hostCores} cores, across every container in this project. Click for the breakdown by service.`
+                    : 'Nothing running to measure.'
+                "
+              >
+                <button
+                  type="button"
+                  class="flex items-center gap-2 text-left font-mono disabled:cursor-default"
+                  :disabled="!usage"
+                  @click="store.showResources()"
+                >
+                  <template v-if="usage">
+                    {{ formatCores(usage.cpuCores) }} cores
+                    <Sparkline :values="cpuHistory" :floor="SPARKLINE_FLOOR_CORES" />
+                  </template>
+                  <span v-else class="font-sans text-slate-400">nothing running</span>
+                </button>
+              </Tooltip>
+              <span class="text-slate-500 dark:text-slate-400">Memory</span>
+              <button
+                type="button"
+                class="text-left font-mono disabled:cursor-default"
+                :disabled="!usage"
+                @click="store.showResources()"
+              >
+                <template v-if="usage">{{ formatBytes(usage.memoryBytes) }}</template>
+                <span v-else class="font-sans text-slate-400">—</span>
+              </button>
+              <span class="text-slate-500 dark:text-slate-400">Services</span>
+              <span>
+                {{ serviceCounts.running }} of {{ serviceCounts.total }} running
+                <span v-if="serviceCounts.unhealthy" class="text-red-600 dark:text-red-400">
+                  · {{ serviceCounts.unhealthy }} unhealthy
+                </span>
+              </span>
+            </template>
+            <template v-if="processes.length">
+              <span class="text-slate-500 dark:text-slate-400">Processes</span>
+              <span>{{ runningProcesses }} of {{ processes.length }} running</span>
+            </template>
+            <template v-if="commands.length">
+              <span class="text-slate-500 dark:text-slate-400">Commands</span>
+              <span>{{ runningCommands }} of {{ commands.length }} running</span>
+            </template>
+            <template v-if="servedDomains.length">
+              <span class="text-slate-500 dark:text-slate-400">HTTPS</span>
+              <span class="truncate">{{ servedDomains.join(", ") }}</span>
+            </template>
+          </div>
+          <RecentActivity :projects="[project.id]" :limit="6" bare />
+          <p class="flex items-center gap-1.5 text-[11px] text-slate-400">
+            <Info class="h-3 w-3" /> Select a service, process or command for its details.
+          </p>
+        </template>
+      </aside>
     </div>
 
     <Modal v-model:open="exportOpen" title="Share commands via mast.yml">
@@ -1694,105 +2544,6 @@ async function clearAppLog() {
       </div>
     </Modal>
 
-    <!-- The application's own log, container logs' missing half: parsed
-         Monolog entries with levels and grouped stack traces, filterable,
-         newest first — instead of scrolling raw laravel.log in an editor. -->
-    <Modal v-model:open="appLogOpen" title="Application log" wide>
-      <div class="space-y-3">
-        <div class="flex flex-wrap items-center gap-2">
-          <Button
-            v-for="f in appLogFilters"
-            :key="f.id"
-            :variant="appLogFilter === f.id ? undefined : 'outline'"
-            size="sm"
-            @click="appLogFilter = f.id"
-          >
-            {{ f.label }}
-          </Button>
-          <div class="ml-auto flex gap-2">
-            <Tooltip text="Truncate storage/logs/laravel.log — the file stays, its history goes.">
-              <Button
-                variant="outline"
-                size="sm"
-                :disabled="store.readOnly || !appLog?.exists"
-                :class="appLogClearArmed ? 'text-red-700 dark:text-red-300' : ''"
-                @click="clearAppLog"
-              >
-                <Trash2 class="h-3.5 w-3.5" />
-                {{ appLogClearArmed ? "Really clear?" : "Clear" }}
-              </Button>
-            </Tooltip>
-            <Button variant="outline" size="sm" @click="loadAppLog">
-              <RotateCw class="h-3.5 w-3.5" /> Refresh
-            </Button>
-          </div>
-        </div>
-        <p v-if="appLogError" class="text-xs text-red-700 dark:text-red-300">
-          Could not read the log: {{ appLogError }}
-        </p>
-        <p v-else-if="appLog == null" class="text-sm text-slate-500 dark:text-slate-400">
-          Reading storage/logs/laravel.log…
-        </p>
-        <p v-else-if="!appLog.exists" class="text-sm text-slate-500 dark:text-slate-400">
-          No <span class="font-mono">storage/logs/laravel.log</span> — the app has not logged
-          anything yet, or <span class="font-mono">LOG_CHANNEL</span> sends logs elsewhere (stderr
-          output shows under the service chip's Logs).
-        </p>
-        <p
-          v-else-if="appLogEntries.length === 0"
-          class="text-sm text-slate-500 dark:text-slate-400"
-        >
-          No entries match this filter.
-        </p>
-        <div v-else class="max-h-[55vh] space-y-1 overflow-y-auto">
-          <div
-            v-for="(entry, i) in appLogEntries"
-            :key="i"
-            class="rounded-md border border-slate-200 dark:border-slate-800"
-          >
-            <button
-              class="flex w-full items-baseline gap-2 px-2 py-1.5 text-left"
-              :class="
-                entry.detail
-                  ? 'cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50'
-                  : 'cursor-default'
-              "
-              @click="entry.detail && toggleAppLogRow(i)"
-            >
-              <span
-                class="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold"
-                :class="levelBadge(entry.level)"
-              >
-                {{ entry.level }}
-              </span>
-              <span class="shrink-0 font-mono text-[11px] text-slate-400">
-                {{ entry.timestamp }}
-              </span>
-              <span class="min-w-0 flex-1 truncate text-xs text-slate-700 dark:text-slate-200">
-                {{ entry.message }}
-              </span>
-              <ChevronDown
-                v-if="entry.detail"
-                class="h-3 w-3 shrink-0 self-center text-slate-400 transition-transform"
-                :class="appLogExpanded.has(i) ? 'rotate-180' : ''"
-              />
-            </button>
-            <pre
-              v-if="entry.detail && appLogExpanded.has(i)"
-              class="overflow-x-auto border-t border-slate-200 bg-slate-50 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-slate-600 dark:border-slate-800 dark:bg-neutral-900 dark:text-slate-300"
-            ><AnsiText
-                :text="`${entry.message}\n\n${entry.detail}`"
-                file-links
-                @open-file="openTraceFile"
-              /></pre>
-          </div>
-        </div>
-        <p v-if="appLog?.truncated" class="text-xs text-slate-400">
-          Showing the newest entries — the file is longer than the read window.
-        </p>
-      </div>
-    </Modal>
-
     <!-- What the LIVE app container says about itself — ini limits via
          ini_get and extensions via php -m — with the vendored runtime's own
          files one click from the editor, and a rebuild to apply them. -->
@@ -1927,68 +2678,6 @@ async function clearAppLog() {
       :focus="httpsFocus"
     />
 
-    <!-- Everything a database GUI asks for, in the copy-icon rhythm of the
-         share settings — plus the host-vs-container caveat, because pointing
-         .env at 127.0.0.1 is the classic follow-up mistake. -->
-    <Modal v-model:open="connOpen" :title="`Connect to ${connService?.name ?? 'database'}`">
-      <p v-if="connRows == null" class="text-sm text-slate-500 dark:text-slate-400">
-        Reading .env…
-      </p>
-      <template v-else>
-        <div class="grid grid-cols-[auto_1fr] items-baseline gap-x-4 gap-y-1.5 text-sm">
-          <template v-for="row in connRows" :key="row.label">
-            <span class="text-slate-500 dark:text-slate-400">{{ row.label }}</span>
-            <span
-              class="flex min-w-0 items-baseline gap-1.5 font-mono text-slate-900 dark:text-slate-100"
-            >
-              <span class="truncate">{{ row.mask ? "••••••••" : row.value }}</span>
-              <Tooltip :text="`Copy the ${row.label.toLowerCase()}.`">
-                <button
-                  :class="['shrink-0', iconButtonClass]"
-                  @click="copyConn(row.label, row.value)"
-                >
-                  <Check v-if="connCopied === row.label" class="h-3.5 w-3.5 text-emerald-600" />
-                  <Copy v-else class="h-3.5 w-3.5" />
-                </button>
-              </Tooltip>
-            </span>
-          </template>
-        </div>
-        <div v-if="connUri" class="mt-3 border-t border-slate-200 pt-3 dark:border-slate-700">
-          <p class="text-xs text-slate-500 dark:text-slate-400">Connection URL:</p>
-          <p
-            class="mt-1 flex items-baseline gap-1.5 font-mono text-xs break-all select-all text-slate-900 dark:text-slate-100"
-          >
-            {{ connUri.replace(/:[^/@:]*@/, ":••••@") }}
-            <Tooltip text="Copy the URL (with the real password).">
-              <button :class="['shrink-0', iconButtonClass]" @click="copyConn('URL', connUri)">
-                <Check v-if="connCopied === 'URL'" class="h-3.5 w-3.5 text-emerald-600" />
-                <Copy v-else class="h-3.5 w-3.5" />
-              </button>
-            </Tooltip>
-          </p>
-        </div>
-        <div v-if="connUri" class="mt-3">
-          <Tooltip
-            text="Hands the URL to whatever database client registered this scheme with your desktop."
-          >
-            <Button
-              variant="outline"
-              size="sm"
-              @click="store.run({ type: 'openDbUrl', url: connUri })"
-            >
-              <Database class="h-3.5 w-3.5" /> Open in database client
-            </Button>
-          </Tooltip>
-        </div>
-        <p class="mt-3 text-xs text-slate-400">
-          These are for programs on this machine — TablePlus, DBeaver, artisan run outside Sail.
-          Inside the containers the app keeps using the service hostname; don't point
-          <span class="font-mono">DB_HOST</span> at 127.0.0.1.
-        </p>
-      </template>
-    </Modal>
-
     <Modal v-model:open="phpConfirmOpen" title="Switch PHP version">
       <div class="space-y-3">
         <p class="text-xs text-slate-500 dark:text-slate-400">
@@ -2107,50 +2796,6 @@ async function clearAppLog() {
         </div>
       </div>
     </Modal>
-
-    <div
-      v-if="op && (opRunning || op.terminal === 'failed' || op.terminal === 'cancelled')"
-      class="mt-3 rounded-md border border-slate-200 bg-slate-50 p-2 dark:border-slate-800 dark:bg-neutral-800/50"
-    >
-      <p class="text-xs font-medium text-slate-600 dark:text-slate-300">
-        {{ op.label }}
-        <span v-if="opRunning" class="text-amber-600 dark:text-amber-400">
-          {{ op.cancelling ? "cancelling…" : "running…" }} {{ formatElapsed(elapsed) }}
-        </span>
-        <span v-else-if="op.terminal === 'cancelled'" class="text-amber-700 dark:text-amber-300"
-          >cancelled</span
-        >
-        <span v-else class="text-red-700 dark:text-red-300">failed: {{ op.error }}</span>
-      </p>
-      <!-- One line, truncated: enough to tell a build that is working from
-           one that has stopped, without the panel and without ever growing
-           the card. -->
-      <p
-        v-if="opRunning && lastLine"
-        class="mt-1 truncate font-mono text-[11px] text-slate-400"
-        :title="lastLine"
-      >
-        {{ lastLine }}
-      </p>
-      <!-- A failure is only actionable if you can see what was run. Matched
-           fixes live in Diagnostics (one home for every repair) — the
-           failure box and the Diagnose button both point there. -->
-      <div v-if="op.terminal === 'failed'" class="mt-1 flex flex-wrap items-center gap-1">
-        <Button v-if="op.fixes.length > 0" variant="outline" size="sm" @click="emit('diagnose')">
-          <Wrench class="h-3.5 w-3.5 text-amber-500" />
-          Fix available — open Diagnose
-        </Button>
-        <Button
-          v-if="op.id >= 0"
-          variant="ghost"
-          size="sm"
-          @click="store.showOperationCommand(op.id)"
-        >
-          <ScrollText class="h-3.5 w-3.5" />
-          Show the command that failed
-        </Button>
-      </div>
-    </div>
 
     <EnvPanel v-model:open="showEnv" :project="project.id" />
   </div>

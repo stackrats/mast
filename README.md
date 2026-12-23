@@ -34,7 +34,7 @@ Laravel Sail works great from the terminal.
 
 The friction starts when you're working across **several Laravel projects at once** — each with its own containers, logs, workers, Horizon, Reverb, databases, ports, and commands.
 
-Mast gives your existing Sail projects a single control center.
+Mast manages your Sail, Compose, Laravel Rust and Laravel Go projects in one place.
 
 - See every project and its current state at a glance.
 - Start complete development workspaces in dependency order.
@@ -56,7 +56,7 @@ Mast gives your existing Sail projects a single control center.
 
 Your existing Sail and Docker Compose workflow remains intact.
 
-Docker remains the source of truth, and Mast stays in sync with changes made from the terminal. Your existing `compose.yaml`, `.env`, and Sail commands continue to work normally.
+For container services, Docker remains the source of truth. Mast stays in sync with changes made from the terminal. Your existing `compose.yaml`, `.env`, and Sail commands continue to work normally.
 
 Close Mast and go straight back to the terminal whenever you want.
 
@@ -183,9 +183,9 @@ Requirements and notes:
 
 # Features
 
-## One place for every Sail project
+## Project discovery
 
-Mast automatically discovers Laravel Sail and Docker Compose projects from the directories you configure.
+Mast automatically discovers Laravel Sail, Docker Compose, Laravel Rust and Laravel Go projects in the directories you configure.
 
 Removing a watched directory also removes its imported projects from Mast unless another watched directory covers them. Managed commands stop before removal; project files remain on disk. A moved or missing project folder shows a path error until it is restored or its new location is imported.
 
@@ -211,7 +211,7 @@ Press `?` for the full list, written in your platform's own modifiers:
 
 Group related projects into workspaces and start them together.
 
-Dependencies can be defined between workspace members. Mast starts each layer in order and waits for its dependencies to become healthy before continuing.
+Dependencies can be defined between workspace members. Mast starts each layer in order and waits for its dependencies to become healthy before continuing. Projects in the same layer start side by side, up to three at a time. If one fails, only the projects that need it are skipped; the rest still start.
 
 That means a workspace containing an API, frontend, and supporting applications can be brought up with one action instead of manually starting each repository.
 
@@ -264,6 +264,50 @@ commands:
 ```
 
 Clone, import, done — everyone gets the same commands, ordering, and readiness. Saving a command under the same name overrides the shared one locally, and the **Share** chip writes your current saved commands into a first `mast.yml` for you. Mistakes in the file surface as project warnings that name the line's problem; they never stop the project from loading.
+
+---
+
+## Laravel Rust and Laravel Go
+
+Use **New project** to create an app from the official [Laravel Rust](https://github.com/laravel/rust/tree/0.x) or [Laravel Go](https://github.com/laravel/go/tree/0.x) starter. Mast downloads the 0.x branch without its Git history. You need Git, the toolchain specified in the project's `Cargo.toml` or `go.mod`, and Node.js with npm for the frontend. The wizard offers to start PostgreSQL and Redis in Docker and run the initial migrations.
+
+You can also import an existing checkout. Mast recognizes a `laravel-rust` runtime dependency in `Cargo.toml` or a `go.laravel.com` requirement in `go.mod`. Discovery reads the manifests without running project code. Projects with an existing Compose file keep their Compose workflow by default. If it only supplies backing services, stop the project and select **Run app on host**.
+
+1. Open **Setup, database & idle suspension** on the project card. **Set up dependencies** creates a missing `.env` from `.env.example` when available, fills a missing app key and blank starter Reverb credentials, fetches Rust or Go dependencies, and runs `npm install` for projects with a frontend. Use this only with projects you trust.
+2. Set `DATABASE_URL` and `REDIS_URL` yourself, or provision services from the card. Mast writes a new `compose.yaml` and updates the connection settings in `.env`. It preserves custom Compose files. Both starters use PostgreSQL. Enable the MySQL driver in your app before choosing MySQL.
+3. Select **Start**. Mast builds and serves the app on loopback, using `SERVER_PORT` or 8000 when available. If that port is busy, Mast picks a free one and shows the URL on the card. **HTTPS** routes a local domain through Mast's Caddy proxy. Docker is optional for a host app that supplies its own dependencies and uses HTTP.
+4. Use **Migration status**, **Migrate**, **Seed**, **Routes** or **Test** to run framework tasks. Start queue workers, the scheduler, Reverb and Vite individually under **Processes**. Vite uses the starter's `dev:vite` npm script.
+
+**Builds & logs** shows recent server output and the last three builds in memory. Source or environment changes rebuild the app and restart its workers. After 15 minutes of inactivity the server and workers sleep. The next request wakes them on the same URL. Choose **Never** for uninterrupted queue or scheduler work. During a long rebuild the listener can return HTTP 503 with a retry interval. **Stop** also stops the backing Compose services and retains their volumes.
+
+Import a worktree as its own project and provision services there to give it fresh database and Redis volumes and separate ports. Mast checks the checkout identity in a copied managed `.env` before starting services or running migrations. Custom database URLs remain your responsibility.
+
+### CLI and MCP
+
+Keep Mast desktop or `mast-daemon` running for long-lived servers started from the CLI. For example, with an imported project named `shop` you can run
+
+```sh
+mast start shop
+mast task shop migration-status
+mast task shop routes
+mast test shop
+mast stop shop
+```
+
+Other tasks are `setup`, `postgres`, `mysql`, `migrate`, `seed` and `test`. The MCP server supports the same project lifecycle, `mast_status`, `mast_wait`, `mast_test`, and `mast_logs` with service `host` or `build`.
+
+### LaraNative
+
+For a LaraNative app, you can share a phone preview command in `mast.yml`.
+
+```yaml
+commands:
+  Phone preview:
+    command: laranative dev --no-open
+```
+
+Start **Phone preview** and open the dev console URL from the command output. Scan **Connect**
+with LaraNative Dev on your phone.
 
 ---
 

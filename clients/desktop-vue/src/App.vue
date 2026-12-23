@@ -8,8 +8,7 @@ import AboutDialog from "./components/AboutDialog.vue";
 import AgentsPane from "./components/AgentsPane.vue";
 import AppMenubar from "./components/AppMenubar.vue";
 import CommandPalette from "./components/CommandPalette.vue";
-import DiagnosticsDialog from "./components/DiagnosticsDialog.vue";
-import LogsDialog from "./components/LogsDialog.vue";
+import DiagnosePane from "./components/DiagnosePane.vue";
 import LogsPanel from "./components/LogsPanel.vue";
 import NewProjectDialog from "./components/NewProjectDialog.vue";
 import HomePane from "./components/HomePane.vue";
@@ -32,13 +31,10 @@ import { useEngineStore } from "./stores/engine";
 
 const store = useEngineStore();
 const settingsOpen = ref(false);
-const diagnosticsOpen = ref(false);
-// A project's Diagnose button scopes the dialog to it; the menubar entry
-// runs the full set.
-const diagnosticsScope = ref<ProjectSummary | null>(null);
+// A project's Diagnose button narrows the checks to it; the sidebar, menubar
+// and palette run the full set.
 function openDiagnostics(scope: ProjectSummary | null = null) {
-  diagnosticsScope.value = scope;
-  diagnosticsOpen.value = true;
+  store.selection = { kind: "diagnose", project: scope?.id ?? null };
 }
 const newProjectOpen = ref(false);
 /** A mast://clone link's URL, waiting to prefill the add-project dialog. */
@@ -221,6 +217,9 @@ const selectedWorkspace = computed(() => {
   return store.workspaces.find((w) => w.id === id) ?? null;
 });
 
+/** Whether the pane shows a workbench, which manages its own scrolling. */
+const workbench = computed(() => selectedProject.value != null || selectedWorkspace.value != null);
+
 function newWorkspace() {
   editingWorkspace.value = null;
   workspaceDialogOpen.value = true;
@@ -255,33 +254,47 @@ function editWorkspace(ws: WorkspaceSummary) {
       <div class="relative flex min-h-0 flex-1">
         <Sidebar @new-workspace="newWorkspace" @edit-workspace="editWorkspace" />
 
-        <main class="min-w-0 flex-1 overflow-y-auto bg-slate-50/40 p-3 sm:p-5 dark:bg-slate-950">
-          <p
-            v-if="store.error"
-            class="mb-4 rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-800 dark:border-red-900 dark:bg-red-950/50 dark:text-red-200"
+        <!-- The logs panel sits under the content pane, not the sidebar: it
+             is about what is on screen, and the sidebar keeps its height. -->
+        <div class="flex min-w-0 flex-1 flex-col">
+          <!-- A project or workspace is a workbench — outline, inspector, each
+               scrolling on its own — so it takes the whole pane. The other
+               panes are pages and scroll as one. -->
+          <main
+            class="relative flex min-h-0 flex-1 flex-col bg-slate-50/40 dark:bg-slate-950"
+            :class="workbench ? 'overflow-hidden' : 'overflow-y-auto p-3 sm:p-5'"
           >
-            {{ store.error }}
-          </p>
+            <p
+              v-if="store.error"
+              class="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-800 dark:border-red-900 dark:bg-red-950/50 dark:text-red-200"
+              :class="workbench ? 'mx-4 mt-3' : 'mb-4'"
+            >
+              {{ store.error }}
+            </p>
 
-          <WorkspaceDetail
-            v-if="selectedWorkspace"
-            :key="selectedWorkspace.id"
-            :workspace="selectedWorkspace"
-            @edit="editWorkspace(selectedWorkspace)"
-          />
-          <div v-else-if="selectedProject" class="mx-auto max-w-4xl">
+            <WorkspaceDetail
+              v-if="selectedWorkspace"
+              :key="selectedWorkspace.id"
+              :workspace="selectedWorkspace"
+              @edit="editWorkspace(selectedWorkspace)"
+            />
             <ProjectCard
+              v-else-if="selectedProject"
               :key="selectedProject.id"
               :project="selectedProject"
               @diagnose="openDiagnostics(selectedProject)"
             />
-          </div>
-          <AgentsPane v-else-if="store.selection.kind === 'agents'" />
-          <HomePane v-else @open-settings="settingsOpen = true" />
-        </main>
-      </div>
+            <AgentsPane v-else-if="store.selection.kind === 'agents'" />
+            <DiagnosePane
+              v-else-if="store.selection.kind === 'diagnose'"
+              :project="store.selection.project"
+            />
+            <HomePane v-else @open-settings="settingsOpen = true" />
+          </main>
 
-      <LogsPanel />
+          <LogsPanel />
+        </div>
+      </div>
 
       <div
         class="flex items-center justify-between border-t border-slate-200 bg-white px-2 py-0.5 dark:border-slate-800 dark:bg-slate-950"
@@ -306,12 +319,10 @@ function editWorkspace(ws: WorkspaceSummary) {
       </div>
 
       <SettingsDialog v-model:open="settingsOpen" />
-      <DiagnosticsDialog v-model:open="diagnosticsOpen" :scope="diagnosticsScope" />
       <NewProjectDialog v-model:open="newProjectOpen" :clone-url="clonePrefill" />
       <WorkspaceDialog v-model:open="workspaceDialogOpen" :editing="editingWorkspace" />
       <AboutDialog v-model:open="aboutOpen" />
       <ShortcutsDialog v-model:open="shortcutsOpen" />
-      <LogsDialog />
     </div>
   </TooltipProvider>
 </template>

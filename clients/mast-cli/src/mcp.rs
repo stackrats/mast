@@ -94,7 +94,7 @@ async fn handle_line(client: &dyn MastClient, line: &str) -> Option<String> {
 /// What an agent should know before it reaches for a tool. Clients that
 /// load tool schemas lazily show an agent only the tools' names, and
 /// nothing in `mast_agents` says "call me before `sail up`".
-const INSTRUCTIONS: &str = "Mast manages this machine's Laravel Sail projects. Use mast_status \
+const INSTRUCTIONS: &str = "Mast manages this machine's Laravel Sail, Rust and Go projects. Use mast_status \
 to see projects and their containers instead of running docker compose blind. Before starting \
 a dev server, a queue worker or `sail up` — especially from a git worktree — call mast_agents: \
 one may already be running, or another worktree's containers may hold the ports. Background \
@@ -125,6 +125,7 @@ async fn tools_call(client: &dyn MastClient, params: &Value) -> Result<Value, (i
     };
     let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
     let outcome = match name {
+        "mast_test" => lifecycle_tool(client, &args, "test").await,
         "mast_status" => status_tool(client, &args).await,
         "mast_start" => lifecycle_tool(client, &args, "start").await,
         "mast_stop" => lifecycle_tool(client, &args, "stop").await,
@@ -189,13 +190,18 @@ fn tool_specs() -> Value {
                 "required": [],
             },
         },
-        lifecycle_spec("mast_start", "Start a project's containers (compose `up -d`), or one service with `service`. Streams the compose output and returns it with the outcome; follow with mast_wait if you need the project healthy before hitting it."),
-        lifecycle_spec("mast_stop", "Stop a project's containers, or one service with `service`."),
-        lifecycle_spec("mast_restart", "Restart a project's containers, or one service with `service`. Restart reuses images and containers — after a compose file or image change use mast_rebuild instead."),
-        lifecycle_spec("mast_rebuild", "Rebuild a project: rebuild images, pull newer ones and recreate the containers, dropping orphans — the recovery when compose config changed underneath running containers (e.g. after a git pull). With `service`, refresh just that container."),
+        {
+            "name":"mast_test",
+            "description":"Run cargo test or go test ./... for an imported Laravel Rust or Go app.",
+            "inputSchema":{"type":"object","properties":{"project":project_arg()},"required":["project"]},
+        },
+        lifecycle_spec("mast_start", "Start a native Laravel app or a project's containers (compose `up -d`), or one service with `service`. Streams the compose output and returns it with the outcome; follow with mast_wait if you need the project healthy before hitting it."),
+        lifecycle_spec("mast_stop", "Stop a native Laravel app or a project's containers, or one service with `service`."),
+        lifecycle_spec("mast_restart", "Restart a native Laravel app or a project's containers, or one service with `service`. Restart reuses images and containers — after a compose file or image change use mast_rebuild instead."),
+        lifecycle_spec("mast_rebuild", "Rebuild a native Laravel app or rebuild images, pull newer ones and recreate the containers, dropping orphans — the recovery when compose config changed underneath running containers (e.g. after a git pull). With `service`, refresh just that container."),
         {
             "name": "mast_logs",
-            "description": "Recent container log lines for one service (stderr lines marked). Use it to see why a service is crashing or what it just printed; for application-level errors prefer mast_laravel_log.",
+            "description": "Recent logs for a service. For native Laravel apps use host for server output or build for the latest build. Use it to see why a service is crashing or what it just printed; for application-level errors prefer mast_laravel_log.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -353,6 +359,7 @@ async fn lifecycle_tool(
         None => name.clone(),
     };
     let action = match (verb, service) {
+        ("test", _) => Action::RunHostTask { id, task: mast_contract::HostTask::Test },
         ("start", None) => Action::StartProject { id },
         ("stop", None) => Action::StopProject { id },
         ("restart", None) => Action::RestartProject { id },
@@ -405,6 +412,19 @@ async fn logs_tool(client: &dyn MastClient, args: &Value) -> Result<String, Stri
     let tail = optional_u64(args, "tail", 100).clamp(1, 1000) as u32;
     let snap = settled_snapshot(client).await;
     let (id, name) = resolve_project(&snap, &wanted)?;
+    if let Some(app) = snap.projects.iter().find(|p| p.id == id).and_then(|p| p.host_app.as_ref()) {
+        let lines = match service.as_str() {
+            "host" => Some(&app.output),
+            "build" => app.builds.first().map(|build| &build.output),
+            _ => None,
+        };
+        if let Some(lines) = lines {
+            return Ok(lines[lines.len().saturating_sub(tail as usize)..].join("\n"));
+        }
+        if service == "build" {
+            return Ok("No builds yet.".into());
+        }
+    }
     let mut stream = client
         .service_logs(id, service.clone(), tail)
         .await
@@ -638,6 +658,21 @@ async fn wait_tool(client: &dyn MastClient, args: &Value) -> Result<String, Stri
         let Some(project) = snap.projects.iter().find(|p| p.id == id) else {
             return Err(format!("{name} is no longer known to the engine"));
         };
+        if let Some(app) = &project.host_app {
+            let url = project.app_url.as_deref().unwrap_or_default();
+            match app.phase {
+                mast_contract::HostPhase::Sleeping => {
+                    return Ok(format!("{name} is sleeping. A request to {url} will wake it."));
+                }
+                mast_contract::HostPhase::Running => {
+                    return Ok(format!("{name} is running at {url}"));
+                }
+                mast_contract::HostPhase::Failed => {
+                    return Err(format!("{name} failed. See mast_logs with service build or host."));
+                }
+                _ => {}
+            }
+        }
         match project.status {
             ProjectStatus::Running => {
                 return Ok(format!(
@@ -798,6 +833,16 @@ fn project_block(project: &ProjectSummary, detailed: bool) -> Vec<String> {
         project.services.len(),
     ));
     out.push(format!("  path: {}", project.path));
+    if let (Some(framework), Some(app)) = (project.framework, &project.host_app) {
+        out.push(format!("  host: {framework:?} ({:?})", app.phase));
+        for issue in &app.issues {
+            out.push(format!("  setup: {issue}"));
+        }
+        if detailed && let Some(build) = app.builds.first() {
+            out.extend(keep_tail(build.output.clone(), 20));
+            out.extend(keep_tail(app.output.clone(), 20));
+        }
+    }
     if let Some(url) = &project.app_url {
         out.push(format!("  app: {url}"));
     }
@@ -1181,6 +1226,8 @@ mod tests {
             status: ProjectStatus::Stopped,
             compose_project_name: None,
             is_sail: true,
+            framework: None,
+            host_app: None,
             services: Vec::new(),
             resolution_error: None,
             warnings: Vec::new(),
@@ -1228,6 +1275,7 @@ mod tests {
             names,
             [
                 "mast_status",
+                "mast_test",
                 "mast_start",
                 "mast_stop",
                 "mast_restart",

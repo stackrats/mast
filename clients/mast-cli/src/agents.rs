@@ -267,6 +267,8 @@ mod tests {
             status: ProjectStatus::Running,
             compose_project_name: Some("shop".into()),
             is_sail: true,
+            framework: None,
+            host_app: None,
             services: Vec::new(),
             resolution_error: None,
             commands: Vec::new(),

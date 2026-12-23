@@ -653,6 +653,7 @@ pub fn run() {
                     }
                 });
             }
+            app.manage(engine.clone());
             app.manage(AppState {
                 client: Arc::new(LocalClient::new(engine)),
                 patch_task: Mutex::new(None),
@@ -689,8 +690,15 @@ pub fn run() {
             tauri::async_runtime::spawn(tray::refresh_loop(app.handle().clone()));
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running mast-desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building mast-desktop")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event
+                && let Some(engine) = app.try_state::<Engine>()
+            {
+                tauri::async_runtime::block_on(engine.shutdown_host_apps());
+            }
+        });
 }
 
 #[cfg(test)]

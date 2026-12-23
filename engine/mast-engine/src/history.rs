@@ -355,7 +355,7 @@ pub(crate) fn describe_action(
         label.push_str(" — ");
         label.push_str(&name);
     }
-    let detail: Vec<&str> = ["service", "name", "key", "process", "path"]
+    let detail: Vec<&str> = ["service", "name", "key", "process", "path", "task"]
         .iter()
         .filter_map(|field| value.get(*field).and_then(|v| v.as_str()))
         .collect();

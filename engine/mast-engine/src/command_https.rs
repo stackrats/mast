@@ -734,6 +734,8 @@ mod tests {
         claims: Vec<CommandDomainRecord>,
     ) -> ProjectEntry {
         let record = mast_project::ProjectRecord {
+            host_enabled: None,
+            idle_minutes: None,
             id: id.into(),
             path: path.to_path_buf(),
             display_name: id.into(),

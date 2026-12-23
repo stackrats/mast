@@ -219,7 +219,10 @@ fn project_submenu(
         .enabled(project.status != ProjectStatus::Running)
         .build(app)?;
     let stop = MenuItemBuilder::with_id(format!("stop:{}", project.id.0), "Stop")
-        .enabled(project.status != ProjectStatus::Stopped)
+        .enabled(
+            project.status != ProjectStatus::Stopped
+                || project.host_app.as_ref().is_some_and(|app| app.port.is_some()),
+        )
         .build(app)?;
     let restart = MenuItemBuilder::with_id(format!("restart:{}", project.id.0), "Restart")
         .enabled(project.status == ProjectStatus::Running)

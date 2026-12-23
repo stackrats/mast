@@ -31,8 +31,26 @@ async fn main() {
     }
     engine.start();
     let path = mast_daemon::default_socket_path();
-    if let Err(e) = mast_daemon::serve(engine, &path).await {
+    let result = tokio::select! {
+        result = mast_daemon::serve(engine.clone(), &path) => result,
+        _ = shutdown_signal() => Ok(()),
+    };
+    engine.shutdown_host_apps().await;
+    if let Err(e) = result {
         eprintln!("daemon failed: {e}");
         std::process::exit(1);
     }
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => (),
+            _ = term.recv() => (),
+        }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }

@@ -38,6 +38,42 @@ pub(crate) struct OpHandle {
     pub(crate) announces: Mutex<Option<(mast_contract::ProjectId, String)>>,
 }
 
+tokio::task_local! {
+    /// Set while a workspace run drives a host-run member: the operation and
+    /// the label ("[name] ") prefixed to each of its output lines, so they
+    /// read like a compose member's. Per member rather than per operation —
+    /// the members of one workspace step start side by side, so a single
+    /// slot on the handle would hand one member's label to another's lines.
+    static OUTPUT_LABEL: (OperationId, String);
+}
+
+/// Run `fut` with every output line it emits on `op` prefixed with `label`.
+/// The label holds while `fut` is polled, wherever that happens — inside a
+/// `FuturesUnordered` next to other members' futures included — but not in a
+/// task `fut` spawns: see [`keep_output_label`].
+pub(crate) async fn with_output_label<F: std::future::Future>(
+    op: OperationId,
+    label: String,
+    fut: F,
+) -> F::Output {
+    OUTPUT_LABEL.scope((op, label), fut).await
+}
+
+/// `fut`, still under the output label it was created under (if any) when
+/// it runs on another task. Task-locals do not cross `tokio::spawn`, so a
+/// forwarder spawned for a labelled member's command is wrapped in this.
+pub(crate) fn keep_output_label<F: std::future::Future>(
+    fut: F,
+) -> impl std::future::Future<Output = F::Output> {
+    let label = OUTPUT_LABEL.try_with(Clone::clone).ok();
+    async move {
+        match label {
+            Some(label) => OUTPUT_LABEL.scope(label, fut).await,
+            None => fut.await,
+        }
+    }
+}
+
 impl Engine {
     pub(crate) fn new_operation(&self) -> (OperationId, Arc<OpHandle>) {
         let id = OperationId(self.inner.next_op.fetch_add(1, Ordering::Relaxed) + 1);
@@ -56,6 +92,16 @@ impl Engine {
     }
 
     pub(crate) fn emit_op(&self, handle: &OpHandle, id: OperationId, kind: OperationEventKind) {
+        // Only this operation's lines: a labelled member may dispatch another
+        // operation, whose output is its own.
+        let label =
+            OUTPUT_LABEL.try_with(|(op, label)| (*op == id).then(|| label.clone())).ok().flatten();
+        let kind = match (kind, label) {
+            (OperationEventKind::Output { line, stderr }, Some(label)) => {
+                OperationEventKind::Output { line: format!("{label}{line}"), stderr }
+            }
+            (kind, _) => kind,
+        };
         // Only a host command's lines are read for a port — a build's
         // thousands of lines are not worth parsing for one.
         if let OperationEventKind::Output { line, .. } = &kind
@@ -317,7 +363,9 @@ impl Engine {
             let engine = self.clone();
             let handle = handle.clone();
             let redactor = redactor.clone();
-            tokio::spawn(async move {
+            // A workspace's native member runs its compose sidecars through
+            // here: their lines are the member's too.
+            tokio::spawn(keep_output_label(async move {
                 while let Some(line) = line_rx.recv().await {
                     engine.emit_op(
                         &handle,
@@ -328,7 +376,7 @@ impl Engine {
                         },
                     );
                 }
-            })
+            }))
         };
         let result = mast_docker::run_streaming(
             argv,

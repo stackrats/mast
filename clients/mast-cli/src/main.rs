@@ -38,7 +38,7 @@ const BANNER: &str = concat!(
 #[command(
     name = "mast",
     version,
-    about = "Control tower for local Laravel Sail development",
+    about = "Manage local Laravel Sail, Rust and Go projects",
     before_help = BANNER
 )]
 struct Cli {
@@ -49,6 +49,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Run the native test suite of a Laravel Rust or Go project.
+    Test { project: String },
+    /// Run a Laravel Rust or Go framework task in the project directory.
+    Task {
+        project: String,
+        #[arg(value_parser=["setup","migrate","migration-status","seed","routes","test","postgres","mysql"])]
+        task: String,
+    },
     /// Projects, workspaces and their live container state.
     Status {
         /// Print the engine snapshot as one JSON document instead of the
@@ -177,6 +185,7 @@ async fn main() {
     // Whether this talks to the app's or the daemon's engine, which outlives
     // this process — what a saved command needs to keep running.
     let mut shared_engine = false;
+    let mut local = None;
     let client: Arc<dyn MastClient> =
         match mast_client_ipc::IpcClient::connect(&mast_daemon::default_socket_path()).await {
             Ok(ipc) => {
@@ -195,10 +204,20 @@ async fn main() {
             )) => {
                 version_mismatch_exit(&error)
             }
-            Err(_) => embedded_engine(observes_only(&command)),
+            Err(_) => {
+                let engine = embedded_engine(observes_only(&command));
+                local = Some(engine.clone());
+                Arc::new(LocalClient::new(engine))
+            }
         };
 
     let code = match command {
+        Command::Test { project } => {
+            lifecycle(client.as_ref(), &project, None, "test", shared_engine).await
+        }
+        Command::Task { project, task } => {
+            lifecycle(client.as_ref(), &project, None, &task, shared_engine).await
+        }
         Command::Status { json } => status(client.as_ref(), json).await,
         Command::Start { project, command: Some(command), wait, .. } => {
             workflow::command(client.as_ref(), shared_engine, &project, &command, "start", wait).await
@@ -211,23 +230,23 @@ async fn main() {
                 .await
         }
         Command::Start { project, service, .. } => {
-            lifecycle(client.as_ref(), &project, service, "start").await
+            lifecycle(client.as_ref(), &project, service, "start", shared_engine).await
         }
         Command::Stop { project, service, .. } => {
-            lifecycle(client.as_ref(), &project, service, "stop").await
+            lifecycle(client.as_ref(), &project, service, "stop", shared_engine).await
         }
         Command::Restart { project, service, .. } => {
-            lifecycle(client.as_ref(), &project, service, "restart").await
+            lifecycle(client.as_ref(), &project, service, "restart", shared_engine).await
         }
         Command::Workspace { verb, name } => {
             let verb = match verb {
                 WorkspaceVerb::Start => "start",
                 WorkspaceVerb::Stop => "stop",
             };
-            workflow::workspace(client.as_ref(), verb, &name).await
+            workflow::workspace(client.as_ref(), verb, &name, shared_engine).await
         }
         Command::Rebuild { project, service } => {
-            lifecycle(client.as_ref(), &project, service, "rebuild").await
+            lifecycle(client.as_ref(), &project, service, "rebuild", shared_engine).await
         }
         Command::Diagnose { project } => diagnose(client.as_ref(), project).await,
         Command::History { background, limit } => {
@@ -249,6 +268,9 @@ async fn main() {
         }
         Command::Mcp => mcp::serve(client.as_ref()).await,
     };
+    if let Some(engine) = local {
+        engine.shutdown_host_apps().await;
+    }
     std::process::exit(code);
 }
 
@@ -286,7 +308,7 @@ fn observes_only(command: &Command) -> bool {
     )
 }
 
-fn embedded_engine(observe_only: bool) -> Arc<dyn MastClient> {
+fn embedded_engine(observe_only: bool) -> Engine {
     let engine = Engine::new(
         EngineConfig::default(),
         EngineDeps {
@@ -308,7 +330,7 @@ fn embedded_engine(observe_only: bool) -> Arc<dyn MastClient> {
         },
     );
     engine.start();
-    Arc::new(LocalClient::new(engine))
+    engine
 }
 
 /// Wait for the effect loops to produce a meaningful snapshot: docker status
@@ -351,10 +373,9 @@ pub(crate) async fn settled_snapshot(client: &dyn MastClient) -> EngineSnapshot 
 /// there is no pass to wait for.
 pub(crate) fn awaiting_resolution(snap: &EngineSnapshot) -> bool {
     snap.docker.available
-        && snap
-            .projects
-            .iter()
-            .any(|p| p.compose_project_name.is_none() && p.resolution_error.is_none())
+        && snap.projects.iter().any(|p| {
+            p.host_app.is_none() && p.compose_project_name.is_none() && p.resolution_error.is_none()
+        })
 }
 
 /// The settled snapshot as one JSON document. It is the wire contract itself
@@ -404,6 +425,20 @@ async fn status(client: &dyn MastClient, json: bool) -> i32 {
         .collect();
     println!();
     for project in &snap.projects {
+        if let (Some(framework), Some(app)) = (project.framework, &project.host_app) {
+            println!(
+                "{} {:<28} {:?}  {:?}  {}",
+                glyph(project.status),
+                project.name,
+                app.phase,
+                framework,
+                project.app_url.as_deref().unwrap_or("")
+            );
+            for issue in &app.issues {
+                println!("    {issue}");
+            }
+            continue;
+        }
         let running = project
             .services
             .iter()
@@ -567,6 +602,7 @@ async fn lifecycle(
     wanted: &str,
     service: Option<String>,
     verb: &str,
+    shared: bool,
 ) -> i32 {
     let snap = settled_snapshot(client).await;
     let (id, name) = match resolve_project(&snap, wanted) {
@@ -576,7 +612,24 @@ async fn lifecycle(
             return 2;
         }
     };
+    if !shared
+        && service.is_none()
+        && matches!(verb, "start" | "restart" | "rebuild")
+        && snap.projects.iter().any(|p| p.id == id && p.host_app.is_some())
+    {
+        eprintln!("Start Mast desktop or mast-daemon to keep the host server running.");
+        return 1;
+    }
+    use mast_contract::HostTask;
     let action = match (verb, service) {
+        ("setup", None) => Action::RunHostTask { id, task: HostTask::Setup },
+        ("postgres", None) => Action::RunHostTask { id, task: HostTask::Postgres },
+        ("mysql", None) => Action::RunHostTask { id, task: HostTask::Mysql },
+        ("test", None) => Action::RunHostTask { id, task: HostTask::Test },
+        ("migrate", None) => Action::RunHostTask { id, task: HostTask::Migrate },
+        ("migration-status", None) => Action::RunHostTask { id, task: HostTask::MigrationStatus },
+        ("routes", None) => Action::RunHostTask { id, task: HostTask::Routes },
+        ("seed", None) => Action::RunHostTask { id, task: HostTask::Seed },
         ("start", None) => Action::StartProject { id },
         ("stop", None) => Action::StopProject { id },
         ("restart", None) => Action::RestartProject { id },
@@ -866,6 +919,8 @@ mod tests {
             status: ProjectStatus::Stopped,
             compose_project_name: None,
             is_sail: true,
+            framework: None,
+            host_app: None,
             services: Vec::new(),
             resolution_error: None,
             warnings: Vec::new(),

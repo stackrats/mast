@@ -407,8 +407,10 @@ async fn reconcile(engine: &Engine) {
         st.projects.values().map(|e| (e.record.id.clone(), e.record.path.clone())).collect()
     };
     let process_env = engine.inner.deps.process_env.clone();
-    let mut resolutions: HashMap<String, Result<mast_compose::ComposeInvocation, String>> =
-        HashMap::new();
+    let mut resolutions = HashMap::new();
+    let mut frameworks = HashMap::new();
+    let mut host_issues = HashMap::new();
+    let mut managed = HashMap::new();
     let mut warnings: HashMap<String, Vec<String>> = HashMap::new();
     let mut redactors: HashMap<String, crate::Redactor> = HashMap::new();
     // (probe port, declared host-port forwards, compose port → `.env` key)
@@ -440,8 +442,10 @@ async fn reconcile(engine: &Engine) {
         let dir = dir.clone();
         let (
             resolved,
+            framework,
             fingerprint,
             project_warnings,
+            issues,
             redactor,
             ports,
             git,
@@ -451,76 +455,92 @@ async fn reconcile(engine: &Engine) {
             manifest,
             worktrees,
         ) = tokio::task::spawn_blocking(move || {
-                let resolved =
-                    mast_compose::resolve_invocation(&dir, &env).map_err(|e| e.to_string());
-                let fingerprint = resolved.as_ref().ok().map(|inv| {
-                    use std::hash::{Hash, Hasher};
-                    let mut h = std::collections::hash_map::DefaultHasher::new();
-                    for file in &inv.files {
-                        file.path.hash(&mut h);
-                        std::fs::read(&file.path).unwrap_or_default().hash(&mut h);
-                    }
-                    h.finish()
-                });
-                // Which key moves which published port, read from the compose
-                // source — the resolved model only carries the numbers.
-                let port_keys: BTreeMap<u16, String> = resolved
-                    .as_ref()
-                    .map(|inv| {
-                        inv.files
-                            .iter()
-                            .filter_map(|f| std::fs::read_to_string(&f.path).ok())
-                            .flat_map(|text| mast_compose::published_port_env_keys(&text))
-                            .filter(|(_, key)| mast_laravel::is_host_port_key(key))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let redactor = crate::Redactor::from_env_file(&dir.join(".env"));
-                let env = mast_compose::parse_env_file(&dir.join(".env"));
-                let app_port = env.get("APP_PORT").and_then(|v| v.parse::<u16>().ok());
-                let mut host_ports: Vec<(String, u16)> = env
-                    .iter()
-                    .filter(|(k, _)| mast_laravel::is_host_port_key(k))
-                    .filter_map(|(k, v)| v.parse::<u16>().ok().map(|p| (k.clone(), p)))
-                    .collect();
-                host_ports.sort();
-                let composer = std::fs::read_to_string(dir.join("composer.json")).ok();
-                let detected =
-                    mast_laravel::processes::detect_processes(composer.as_deref(), &env);
-                let app_service = env
-                    .get("APP_SERVICE")
-                    .cloned()
-                    .unwrap_or_else(|| "laravel.test".to_string());
-                (
-                    resolved,
-                    fingerprint,
-                    mast_project::project_warnings(&dir),
-                    redactor,
-                    (app_port, host_ports, port_keys),
-                    git_info(&dir),
-                    (detected, app_service),
-                    mast_laravel::app_url(&env),
-                    crate::php::php_info(&dir),
-                    crate::manifest::read(&dir),
-                    crate::agents::read_worktrees(&dir),
-                )
-            })
-            .await
-            .unwrap_or_else(|e| {
-                (
-                    Err(e.to_string()),
-                    None,
-                    Vec::new(),
-                    crate::Redactor::default(),
-                    (None, Vec::new(), BTreeMap::new()),
-                    (None, None),
-                    (Vec::new(), String::new()),
-                    None,
-                    None,
-                    crate::manifest::Manifest::default(),
-                    Vec::new(),
-                )
+            let framework = mast_project::framework(&dir);
+            let resolved = match mast_compose::resolve_invocation(&dir, &env) {
+                Ok(invocation) => Ok(Some(invocation)),
+                Err(mast_compose::ComposeError::NoComposeFile(_))
+                    if framework.is_some_and(mast_contract::Framework::uses_host) =>
+                {
+                    Ok(None)
+                }
+                Err(error) => Err(error.to_string()),
+            };
+            let invocation = resolved.as_ref().ok().and_then(Option::as_ref);
+            let fingerprint = invocation.map(|inv| {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                for file in &inv.files {
+                    file.path.hash(&mut h);
+                    std::fs::read(&file.path).unwrap_or_default().hash(&mut h);
+                }
+                h.finish()
             });
+            // Which key moves which published port, read from the compose
+            // source — the resolved model only carries the numbers.
+            let port_keys: BTreeMap<u16, String> = invocation
+                .map(|inv| {
+                    inv.files
+                        .iter()
+                        .filter_map(|f| std::fs::read_to_string(&f.path).ok())
+                        .flat_map(|text| mast_compose::published_port_env_keys(&text))
+                        .filter(|(_, key)| mast_laravel::is_host_port_key(key))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let redactor = crate::Redactor::from_env_file(&dir.join(".env"));
+            let env = mast_compose::parse_env_file(&dir.join(".env"));
+            let app_port = env.get("APP_PORT").and_then(|v| v.parse::<u16>().ok());
+            let mut host_ports: Vec<(String, u16)> = env
+                .iter()
+                .filter(|(k, _)| mast_laravel::is_host_port_key(k))
+                .filter_map(|(k, v)| v.parse::<u16>().ok().map(|p| (k.clone(), p)))
+                .collect();
+            host_ports.sort();
+            let composer = std::fs::read_to_string(dir.join("composer.json")).ok();
+            let detected = mast_laravel::processes::detect_processes(composer.as_deref(), &env);
+            let app_service =
+                env.get("APP_SERVICE").cloned().unwrap_or_else(|| "laravel.test".to_string());
+            (
+                resolved,
+                framework,
+                fingerprint,
+                mast_project::project_warnings(&dir),
+                (
+                    crate::host_setup::issues(&dir, framework, &env),
+                    framework.is_some_and(mast_contract::Framework::uses_host)
+                        && crate::host_setup::managed_stack(&dir),
+                ),
+                redactor,
+                (app_port, host_ports, port_keys),
+                git_info(&dir),
+                (detected, app_service),
+                mast_laravel::app_url(&env),
+                crate::php::php_info(&dir),
+                crate::manifest::read(&dir),
+                crate::agents::read_worktrees(&dir),
+            )
+        })
+        .await
+        .unwrap_or_else(|e| {
+            (
+                Err(e.to_string()),
+                None,
+                None,
+                Vec::new(),
+                (Vec::new(), false),
+                crate::Redactor::default(),
+                (None, Vec::new(), BTreeMap::new()),
+                (None, None),
+                (Vec::new(), String::new()),
+                None,
+                None,
+                crate::manifest::Manifest::default(),
+                Vec::new(),
+            )
+        });
+        frameworks.insert(id.clone(), framework);
+        host_issues.insert(id.clone(), issues.0);
+        managed.insert(id.clone(), issues.1);
         resolutions.insert(id.clone(), resolved);
         fingerprints.insert(id.clone(), fingerprint);
         warnings.insert(id.clone(), project_warnings);
@@ -539,7 +559,7 @@ async fn reconcile(engine: &Engine) {
     // external edit rewrites the file without touching the invocation.
     let mut models: HashMap<String, Result<mast_compose::ResolvedModel, String>> = HashMap::new();
     for (id, resolution) in &resolutions {
-        if let Ok(invocation) = resolution {
+        if let Ok(Some(invocation)) = resolution {
             let fingerprint = fingerprints.get(id).copied().flatten();
             let needs_model = {
                 let st = engine.inner.state.lock().unwrap();
@@ -585,7 +605,7 @@ async fn reconcile(engine: &Engine) {
             // root too, and must not be scanned as the project's app.
             let compose_name = resolutions
                 .get(id)
-                .and_then(|r| r.as_ref().ok())
+                .and_then(|r| r.as_ref().ok().and_then(Option::as_ref))
                 .map(|invocation| invocation.project_name.as_str());
             let worktrees = worktree_lists.get(id).map(Vec::as_slice).unwrap_or_default();
             let matched: Vec<&ContainerObservation> = observations
@@ -685,6 +705,7 @@ async fn reconcile(engine: &Engine) {
                 path: c.path.to_string_lossy().into_owned(),
                 name: c.name.clone(),
                 is_sail: c.is_sail,
+                framework: c.framework,
             })
             .collect();
         if st.watched_directories == directories && st.discovered != discovered {
@@ -708,7 +729,7 @@ async fn reconcile(engine: &Engine) {
                 entry.app_port = *app_port;
             }
             match resolutions.get(&id) {
-                Some(Ok(invocation)) => {
+                Some(Ok(Some(invocation))) => {
                     if entry.invocation.as_ref() != Some(invocation) {
                         entry.invocation = Some(invocation.clone());
                     }
@@ -724,6 +745,12 @@ async fn reconcile(engine: &Engine) {
                         }
                         None => summary.resolution_error = None,
                     }
+                }
+                Some(Ok(None)) => {
+                    entry.invocation = None;
+                    entry.model = None;
+                    entry.compose_fingerprint = None;
+                    summary.resolution_error = None;
                 }
                 Some(Err(e)) => {
                     entry.invocation = None;
@@ -747,6 +774,23 @@ async fn reconcile(engine: &Engine) {
                 .as_ref()
                 .map(|i| i.is_sail())
                 .unwrap_or(entry.record.is_sail);
+            let framework = frameworks.get(&id).copied().flatten();
+            // Keep ownership of an active server even during an editor's
+            // atomic replacement of Cargo.toml or go.mod.
+            if !summary.host_app.as_ref().is_some_and(|app| app.port.is_some()) {
+                summary.framework = framework;
+                if framework.is_some_and(mast_contract::Framework::uses_host)
+                    && entry
+                        .record
+                        .host_enabled
+                        .unwrap_or(entry.invocation.is_none() || managed.get(&id) == Some(&true))
+                {
+                    let app = summary.host_app.get_or_insert_with(Default::default);
+                    app.idle_minutes = entry.record.idle_minutes.unwrap_or(15);
+                } else {
+                    summary.host_app = None;
+                }
+            }
             summary.warnings = warnings.get(&id).cloned().unwrap_or_default();
             if entry.invocation.as_ref().is_some_and(|i| i.both_base_families) {
                 summary.warnings.push(
@@ -868,6 +912,12 @@ async fn reconcile(engine: &Engine) {
                 summary.status = derive_status(&summary.services);
             }
 
+            if let Some(app) = &mut summary.host_app {
+                app.issues = host_issues.get(&id).cloned().unwrap_or_default();
+                summary.processes =
+                    entry.summary.processes.iter().filter(|p| p.running).cloned().collect();
+                crate::host::sync_summary(&mut summary);
+            }
             if missing_directories.contains(&id) {
                 summary.resolution_error = Some(format!(
                     "project directory is missing: {} — restore it or import its new location",
@@ -893,7 +943,9 @@ async fn reconcile(engine: &Engine) {
         capture_requests
     });
     for project in missing_directories {
-        engine.cancel_project_operations(&mast_contract::ProjectId(project), None);
+        let id = mast_contract::ProjectId(project);
+        engine.cancel_project_operations(&id, None);
+        engine.stop_host(&id).await;
     }
     // Off the lock: read each dead container's tail before anything removes
     // it. Detached, because a reconcile must not wait on docker logs.

@@ -13,6 +13,7 @@ export type PaletteEffect =
   | { kind: "select"; id: ProjectId }
   | { kind: "home" }
   | { kind: "agents" }
+  | { kind: "diagnose" }
   | { kind: "workspace"; id: string }
   /** Dispatch an engine action, tracked as an operation on `project`. */
   | { kind: "action"; action: Action; project: ProjectId; label: string }
@@ -89,7 +90,7 @@ export function buildPalette(
     if (!running) {
       items.push(verb("Start", { type: "startProject", id: p.id }, "start", "up boot launch"));
     }
-    if (p.status !== "stopped") {
+    if (p.status !== "stopped" || p.hostApp?.port) {
       items.push(verb("Stop", { type: "stopProject", id: p.id }, "stop", "down halt"));
       items.push(verb("Restart", { type: "restartProject", id: p.id }, "restart", "bounce reload"));
     }
@@ -187,6 +188,13 @@ export function buildPalette(
       group: "App",
       keywords: "worktrees claude codex sessions leftovers orphaned processes clean up",
       effect: { kind: "agents" },
+    },
+    {
+      id: "nav:diagnose",
+      title: "Diagnose",
+      group: "App",
+      keywords: "diagnostics doctor health check repair fix problems broken",
+      effect: { kind: "diagnose" },
     },
     {
       id: "app:settings",
