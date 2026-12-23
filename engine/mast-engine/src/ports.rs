@@ -405,25 +405,33 @@ mod tests {
         assert_eq!(file.get("APP_URL").unwrap().value, "http://localhost:3000");
     }
 
+    /// Bound while `addr` has a listener, free once it is gone. A released
+    /// port is anyone's — tests run in parallel, and most of them ask for a
+    /// free one — so another taking it straight away proves nothing: only
+    /// every port reading as bound after its release does.
+    fn assert_probe_follows_a_listener_on(addr: IpAddr) {
+        let freed = (0..20).any(|_| {
+            let listener = TcpListener::bind((addr, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            assert!(port_is_bound(port));
+            drop(listener);
+            !port_is_bound(port)
+        });
+        assert!(freed, "no port read as free after its listener on {addr} was gone");
+    }
+
     #[test]
     fn binding_detects_a_real_listener() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        assert!(port_is_bound(port));
-        drop(listener);
-        assert!(!port_is_bound(port));
+        assert_probe_follows_a_listener_on(Ipv4Addr::LOCALHOST.into());
     }
 
     #[test]
     fn binding_detects_a_listener_on_the_ipv6_loopback_alone() {
         // A vite/node dev server bound only to [::1] — invisible to a v4
         // probe, but docker's wildcard publish still collides with it.
-        let Ok(listener) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) else {
+        if TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_err() {
             return; // no IPv6 on this host — nothing to prove
-        };
-        let port = listener.local_addr().unwrap().port();
-        assert!(port_is_bound(port));
-        drop(listener);
-        assert!(!port_is_bound(port));
+        }
+        assert_probe_follows_a_listener_on(Ipv6Addr::LOCALHOST.into());
     }
 }
