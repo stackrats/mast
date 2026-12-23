@@ -1300,10 +1300,26 @@ async fn a_step_of_never_ready_members_waits_one_ready_timeout() {
         save_workspace(&rig, rig_members(&rig, &[("wsa", &[]), ("wsb", &[]), ("wsc", &["wsa"])]))
             .await;
 
-    let began = Instant::now();
-    let (failure, lines) = start_workspace_collect(&rig.engine, ws).await;
-    let took = began.elapsed();
-    let failure = failure.expect("the start must fail");
+    // Timed from the step's first member, not from the dispatch: the run
+    // creates the workspace's network first, and a Docker that never answers
+    // (CI's Windows runner) spends that command's whole 20s budget.
+    let op = rig.engine.dispatch(Action::StartWorkspace { id: ws }).unwrap();
+    let mut events = rig.engine.operation_events(op).unwrap();
+    let mut began = None;
+    let mut lines = Vec::new();
+    let failure = loop {
+        match events.next().await.expect("the run ends with an event").kind {
+            OperationEventKind::Output { line, .. } => {
+                if line.ends_with("] start…") {
+                    began.get_or_insert_with(Instant::now);
+                }
+                lines.push(line);
+            }
+            OperationEventKind::Failed { error } => break error,
+            kind => assert!(!kind.is_terminal(), "the start must fail: {lines:#?}"),
+        }
+    };
+    let took = began.expect("a member started").elapsed();
     let reasons = failure
         .strip_prefix("internal error: ")
         .and_then(|f| f.strip_suffix("; not started: wsc"))
