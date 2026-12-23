@@ -4759,3 +4759,90 @@ async fn native_server_binds_rebuilds_and_stops_its_workers() {
     assert!(p.host_app.as_ref().unwrap().port.is_none());
     assert!(p.processes.iter().all(|p| !p.running));
 }
+
+/// Reverb is the app built with one more feature: a second binary under the
+/// name the running server already holds, which Windows will not overwrite.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_reverb_runs_beside_the_server() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("socket-app");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::create_dir_all(dir.join("stub/src")).unwrap();
+    std::fs::write(
+        dir.join("stub/Cargo.toml"),
+        "[package]\nname='laravel-rust'\nversion='0.1.0'\n[features]\nreverb=[]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("stub/src/lib.rs"),
+        "pub const REVERB: bool = cfg!(feature = \"reverb\");\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname='socket'\nversion='0.1.0'\nedition='2024'\n\
+         [dependencies]\nlaravel-rust={path='stub'}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.rs"),
+        r#"
+        fn main() {
+            let reverb = std::env::args().nth(1).as_deref() == Some("reverb:start");
+            assert_eq!(laravel_rust::REVERB, reverb);
+            let prefix = if reverb { "REVERB_SERVER" } else { "SERVER" };
+            let of = |key: &str| std::env::var(format!("{prefix}_{key}")).unwrap();
+            let socket = std::net::TcpListener::bind(format!("{}:{}", of("HOST"), of("PORT")));
+            for client in socket.unwrap().incoming() {
+                drop(client);
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join(".env"), "SERVER_PORT=0\nREVERB_SERVER_PORT=0\n").unwrap();
+    let engine = test_engine(tmp.path(), Arc::new(DeadConnector));
+    engine.start();
+    run_action(&engine, Action::ImportProject { path: dir.display().to_string() }).await;
+    let snap = wait_until(&engine, "rust app", |s| {
+        s.projects.first().is_some_and(|p| p.host_app.is_some())
+    })
+    .await;
+    let id = snap.projects[0].id.clone();
+    run_action(&engine, Action::StartProject { id: id.clone() }).await;
+    let op = engine
+        .dispatch(Action::StartProcess { id: id.clone(), process: "reverb".into() })
+        .unwrap();
+    let mut events = engine.operation_events(op).unwrap();
+    let snap = wait_until(&engine, "reverb port", |s| {
+        s.projects[0].host_app.as_ref().is_some_and(|app| app.reverb_port.is_some())
+    })
+    .await;
+    let port = snap.projects[0].host_app.as_ref().unwrap().reverb_port.unwrap();
+    // The port is announced before cargo has built the worker, so wait for
+    // the worker itself to answer, or for its operation to say why not.
+    let mut lines = Vec::new();
+    let answered = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            tokio::select! {
+                event = events.next() => match event.map(|e| e.kind) {
+                    Some(OperationEventKind::Output { line, .. }) => lines.push(line),
+                    Some(kind) if !kind.is_terminal() => {}
+                    ended => {
+                        lines.push(format!("{ended:?}"));
+                        break false;
+                    }
+                },
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                    if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                        break true;
+                    }
+                }
+            }
+        }
+    })
+    .await;
+    assert_eq!(answered, Ok(true), "{lines:#?}");
+    assert_eq!(engine.snapshot().projects[0].status, ProjectStatus::Running);
+    run_action(&engine, Action::StopProject { id }).await;
+    assert!(engine.snapshot().projects[0].processes.iter().all(|p| !p.running));
+}

@@ -847,6 +847,11 @@ impl Engine {
             let dependency = mast_project::laravel_rust_dependency(&dir)
                 .ok_or_else(|| invalid("Laravel Rust dependency is missing"))?;
             args.splice(2..2, ["--features".into(), format!("{dependency}/reverb")]);
+            // The extra feature makes a different binary under the same name,
+            // and Windows will not replace the one the server is running.
+            if cfg!(windows) {
+                args.splice(2..2, ["--target-dir".into(), "target/reverb".into()]);
+            }
         }
         let mut upstream = run.upstream.subscribe();
         run.activity.send_replace(Instant::now());
